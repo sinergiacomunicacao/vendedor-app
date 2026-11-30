@@ -5,12 +5,21 @@
 
 export type ColunaPlanilha = {
   titulo: string;
-  tipo?: "texto" | "moeda" | "percentual" | "inteiro";
+  // "data": o valor é o horário em milissegundos (Date.getTime()).
+  tipo?: "texto" | "moeda" | "percentual" | "inteiro" | "data";
   // Soma na linha de total.
   total?: boolean;
+  // Texto longo: quebra dentro da célula (a linha fica mais alta).
+  quebra?: boolean;
 };
 
-export type Destaque = { rotulo: string; valor: number; cor?: "primaria" | "neutra" | "verde" };
+export type Destaque = {
+  rotulo: string;
+  valor: number;
+  cor?: "primaria" | "neutra" | "verde";
+  // Contagem (sem R$).
+  inteiro?: boolean;
+};
 
 export type AbaSinergia = {
   // Nome da aba e da tabela (sem espaços no nome da tabela, gerado daqui).
@@ -52,6 +61,9 @@ const ESTILO = {
   inteiro: 12,
   cabecalhoDireita: 13,
   cabecalhoCentro: 14,
+  destaqueInteiro: 15,
+  data: 16,
+  textoQuebra: 17,
 };
 
 const LINHA_ROTULOS = 6;
@@ -101,13 +113,37 @@ function linhaXml(numero: number, celulas: string, altura?: number) {
 }
 
 function estiloDaColuna(coluna: ColunaPlanilha) {
-  return ESTILO[coluna.tipo ?? "texto"];
+  return coluna.quebra ? ESTILO.textoQuebra : ESTILO[coluna.tipo ?? "texto"];
+}
+
+// Número de série do Excel para a data local de um horário em milissegundos.
+function serialDeData(ms: number) {
+  const d = new Date(ms);
+  return Math.round((Date.UTC(d.getFullYear(), d.getMonth(), d.getDate()) - Date.UTC(1899, 11, 30)) / 86400000);
+}
+
+// O Excel não ajusta sozinho a altura de linhas geradas assim: estima quantas
+// linhas de texto a célula mais longa vai ocupar.
+function alturaDaLinha(aba: AbaSinergia, valores: (string | number)[], larguras: number[]) {
+  let linhasDeTexto = 1;
+  aba.colunas.forEach((coluna, i) => {
+    if (!coluna.quebra) return;
+    // Com folga: a quebra é por palavra e a fonte não tem largura fixa.
+    const cabem = Math.max(1, larguras[i] - 6);
+    const ocupa = String(valores[i] ?? "")
+      .split("\n")
+      .reduce((t, trecho) => t + Math.max(1, Math.ceil(trecho.length / cabem)), 0);
+    linhasDeTexto = Math.max(linhasDeTexto, ocupa);
+  });
+  return Math.min(180, Math.max(18, linhasDeTexto * 15 + 6));
 }
 
 // O título acompanha o alinhamento dos dados da coluna.
 function estiloDoCabecalho(coluna: ColunaPlanilha) {
   if (coluna.tipo === "moeda") return ESTILO.cabecalhoDireita;
-  if (coluna.tipo === "percentual" || coluna.tipo === "inteiro") return ESTILO.cabecalhoCentro;
+  if (coluna.tipo === "percentual" || coluna.tipo === "inteiro" || coluna.tipo === "data") {
+    return ESTILO.cabecalhoCentro;
+  }
   return ESTILO.cabecalho;
 }
 
@@ -117,15 +153,17 @@ function larguraDaColuna(aba: AbaSinergia, indice: number) {
     0,
     ...aba.linhas.map((l) => {
       const v = l[indice];
-      return typeof v === "number" ? (coluna.tipo === "moeda" ? 13 : 7) : String(v ?? "").length;
+      if (typeof v === "number") return coluna.tipo === "moeda" ? 13 : coluna.tipo === "data" ? 10 : 7;
+      return Math.max(...String(v ?? "").split("\n").map((trecho) => trecho.length));
     })
   );
   // O título pode quebrar em duas linhas, então não precisa caber inteiro. As
   // primeiras colunas também mostram os destaques (valores em fonte maior).
   const minima = indice < (aba.destaques?.length ?? 0) ? 18 : coluna.tipo === "moeda" ? 15 : 9;
-  const largura = Math.max(maiorDado + 3, Math.min(coluna.titulo.length + 5, 16), minima);
+  // +5: folga do recuo das células de texto.
+  const largura = Math.max(maiorDado + 5, Math.min(coluna.titulo.length + 5, 20), minima);
   // A primeira coluna abriga o logo.
-  return Math.min(indice === 0 ? Math.max(largura, 26) : largura, 46);
+  return Math.min(indice === 0 ? Math.max(largura, 26) : largura, coluna.quebra ? 46 : 50);
 }
 
 function nomeDaTabela(nome: string) {
@@ -175,7 +213,11 @@ function planilhaXml(aba: AbaSinergia, temLogo: boolean) {
       LINHA_VALORES,
       destaques
         .map((d, i) =>
-          celulaNumero(`${letraDaColuna(i)}${LINHA_VALORES}`, d.valor, estiloDestaque[d.cor ?? "primaria"])
+          celulaNumero(
+            `${letraDaColuna(i)}${LINHA_VALORES}`,
+            d.valor,
+            d.inteiro ? ESTILO.destaqueInteiro : estiloDestaque[d.cor ?? "primaria"]
+          )
         )
         .join(""),
       destaques.length ? 24 : 4
@@ -191,17 +233,21 @@ function planilhaXml(aba: AbaSinergia, temLogo: boolean) {
       32
     )
   );
+  const larguras = colunas.map((_, i) => larguraDaColuna(aba, i));
   linhas.forEach((valores, l) => {
     const numero = LINHA_CABECALHO + 1 + l;
     const celulas = colunas
       .map((coluna, i) => {
         const ref = `${letraDaColuna(i)}${numero}`;
         const valor = valores[i];
-        if (typeof valor === "number") return celulaNumero(ref, valor, estiloDaColuna(coluna));
+        if (typeof valor === "number") {
+          const numeroDaCelula = coluna.tipo === "data" ? serialDeData(valor) : valor;
+          return celulaNumero(ref, numeroDaCelula, estiloDaColuna(coluna));
+        }
         return valor ? celulaTexto(ref, valor, estiloDaColuna(coluna)) : `<c r="${ref}" s="${estiloDaColuna(coluna)}"/>`;
       })
       .join("");
-    xml.push(linhaXml(numero, celulas, 18));
+    xml.push(linhaXml(numero, celulas, alturaDaLinha(aba, valores, larguras)));
   });
   const tabela = nomeDaTabela(aba.nome);
   xml.push(
@@ -226,8 +272,8 @@ function planilhaXml(aba: AbaSinergia, temLogo: boolean) {
     )
   );
 
-  const cols = colunas
-    .map((_, i) => `<col min="${i + 1}" max="${i + 1}" width="${larguraDaColuna(aba, i)}" customWidth="1"/>`)
+  const cols = larguras
+    .map((largura, i) => `<col min="${i + 1}" max="${i + 1}" width="${largura}" customWidth="1"/>`)
     .join("");
   const desenho = temLogo ? '<drawing r:id="rId2"/>' : "";
 
@@ -279,9 +325,10 @@ function estilos() {
 
   return (
     `${XML}<styleSheet xmlns="${NS_PLANILHA}">` +
-    '<numFmts count="2">' +
+    '<numFmts count="3">' +
     '<numFmt numFmtId="164" formatCode="&quot;R$&quot;\\ #,##0.00;\\-&quot;R$&quot;\\ #,##0.00;&quot;-&quot;"/>' +
-    '<numFmt numFmtId="165" formatCode="General&quot;%&quot;"/></numFmts>' +
+    '<numFmt numFmtId="165" formatCode="General&quot;%&quot;"/>' +
+    '<numFmt numFmtId="166" formatCode="dd/mm/yyyy"/></numFmts>' +
     '<fonts count="7">' +
     fonte(11, COR.texto) +
     fonte(18, COR.primaria, true) +
@@ -298,7 +345,7 @@ function estilos() {
     '<borders count="2"><border><left/><right/><top/><bottom/><diagonal/></border>' +
     `<border><left/><right/><top/>${lado("bottom", COR.amarelo, "medium")}<diagonal/></border></borders>` +
     '<cellStyleXfs count="1"><xf numFmtId="0" fontId="0" fillId="0" borderId="0"/></cellStyleXfs>' +
-    '<cellXfs count="15">' +
+    '<cellXfs count="18">' +
     '<xf numFmtId="0" fontId="0" fillId="0" borderId="0" xfId="0"/>' +
     xf(1, { alinhamento: 'vertical="bottom"' }) +
     xf(2, { alinhamento: 'vertical="top"' }) +
@@ -314,6 +361,9 @@ function estilos() {
     xf(0, { numFmt: 1, alinhamento: alinhado("center") }) +
     xf(0, { alinhamento: alinhado("right", true) }) +
     xf(0, { alinhamento: alinhado("center", true) }) +
+    xf(4, { numFmt: 1, fill: 3, border: 1, alinhamento: 'horizontal="left" vertical="center"' }) +
+    xf(0, { numFmt: 166, alinhamento: alinhado("center") }) +
+    xf(0, { alinhamento: alinhado("left", true) }) +
     "</cellXfs>" +
     '<cellStyles count="1"><cellStyle name="Normal" xfId="0" builtinId="0"/></cellStyles>' +
     // Estilo de tabela "Sinergia": as cores acompanham filtro e ordenação.

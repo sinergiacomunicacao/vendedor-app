@@ -1,4 +1,3 @@
-import * as XLSX from "xlsx";
 import { Image, Platform } from "react-native";
 import { AbaSinergia, gerarXlsxSinergia } from "./xlsxSinergia";
 
@@ -45,23 +44,9 @@ async function carregarLogo(): Promise<Uint8Array | undefined> {
   }
 }
 
-// Planilha com a identidade visual da Sinergia (logo, cores e tabelas).
+// Planilha com a identidade visual da Sinergia (logo, cores e tabelas). Sai em
+// .xlsx de verdade (não .csv) para os acentos nunca dependerem de como o Excel
+// ou o Planilhas Google interpretam um arquivo de texto.
 export async function exportarPlanilhaSinergia(nomeArquivo: string, abas: AbaSinergia[], titulo: string) {
   await salvarArquivo(nomeArquivo, gerarXlsxSinergia(abas, await carregarLogo()), titulo);
-}
-
-// Exporta como .xlsx de verdade (não .csv) para nunca depender de como o
-// Excel/Planilhas Google decide interpretar a codificação de um arquivo de
-// texto — evita acentos/cedilha saindo corrompidos ao abrir o arquivo.
-export async function exportarPlanilha(nomeArquivo: string, colunas: string[], linhas: string[][]) {
-  const planilha = XLSX.utils.aoa_to_sheet([colunas, ...linhas]);
-  const pasta = XLSX.utils.book_new();
-  XLSX.utils.book_append_sheet(pasta, planilha, "Clientes");
-
-  if (Platform.OS === "web") {
-    XLSX.writeFile(pasta, nomeArquivo, { bookType: "xlsx" });
-    return;
-  }
-  const bytes = XLSX.write(pasta, { type: "array", bookType: "xlsx" }) as ArrayBuffer;
-  await salvarArquivo(nomeArquivo, new Uint8Array(bytes), "Exportar clientes");
 }

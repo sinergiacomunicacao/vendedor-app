@@ -14,30 +14,13 @@ import { ouvirTodosClientes } from "../services/clientes";
 import { Estabelecimento, ouvirEstabelecimentos } from "../services/estabelecimentos";
 import { ouvirVendedores, Vendedor } from "../services/vendedores";
 import { colors } from "../theme/colors";
-import {
-  Cliente,
-  ESTAGIOS,
-  Estagio,
-  estabelecimentosDoCliente,
-  labelPrazo,
-  normalizarProdutoInteresse,
-  statusDesconto,
-  valorTotalCliente,
-} from "../types";
-import { exportarPlanilha } from "../utils/planilha";
-import { formatarMoeda, formatarPercentual, maskData, parseData } from "../utils/format";
+import { Cliente, ESTAGIOS, Estagio, estabelecimentosDoCliente, valorTotalCliente } from "../types";
+import { showAlert } from "../utils/alert";
+import { exportarPlanilhaSinergia } from "../utils/planilha";
+import { labelEstagio, montarRelatorioClientes } from "../utils/relatorioClientes";
+import { formatarMoeda, maskData, parseData } from "../utils/format";
 
 type Props = NativeStackScreenProps<AppStackParamList, "Relatorio">;
-
-function rotuloDesconto(cliente: Cliente) {
-  const status = statusDesconto(cliente);
-  if (status === "nenhum") return "Sem desconto";
-  if (status === "pendente") return "Pendente de aprovação";
-  const data = cliente.descontoAprovadoEm
-    ? ` em ${new Date(cliente.descontoAprovadoEm).toLocaleDateString("pt-BR")}`
-    : "";
-  return `Aprovado por ${cliente.descontoAprovadoPor || "gestor"}${data}`;
-}
 
 const CORES_ESTAGIO: Record<Estagio, string> = {
   contato: colors.accent,
@@ -45,10 +28,6 @@ const CORES_ESTAGIO: Record<Estagio, string> = {
   fechado: colors.success,
   perdido: colors.danger,
 };
-
-function labelEstagio(estagio: Estagio) {
-  return ESTAGIOS.find((e) => e.id === estagio)?.label ?? estagio;
-}
 
 export default function RelatorioScreen({ navigation }: Props) {
   const [clientes, setClientes] = useState<Cliente[]>([]);
@@ -129,61 +108,32 @@ export default function RelatorioScreen({ navigation }: Props) {
     [clientesFiltrados]
   );
 
+  // O que está selecionado, para o subtítulo da planilha.
+  function descricaoDosFiltros() {
+    const partes: string[] = [];
+    if (dataInicio || dataFim) {
+      partes.push(`Cadastro: ${dataInicio || "início"} a ${dataFim || "hoje"}`);
+    }
+    if (vendedorIds.length > 0) partes.push(`Vendedor: ${vendedorIds.map(nomeVendedor).join(", ")}`);
+    if (estabelecimentoNomes.length > 0) {
+      partes.push(`Estabelecimento: ${estabelecimentoNomes.join(", ")}`);
+    }
+    if (clienteIds.length > 0) {
+      partes.push(`Clientes: ${clientesSelecionados.map((c) => c.razaoSocial).join(", ")}`);
+    }
+    return partes.length > 0 ? partes.join("  ·  ") : "Todos os clientes";
+  }
+
   async function handleExportar() {
     setExportando(true);
     try {
-      const colunas = [
-        "Razão Social",
-        "Responsável",
-        "CNPJ",
-        "Telefone",
-        "Email",
-        "Estabelecimento",
-        "Produtos de Interesse",
-        "Valor Total",
-        "Desconto",
-        "Estágio",
-        "Data de Fechamento",
-        "Observações",
-        "Cancelado",
-        "Motivo do Cancelamento",
-        "Vendedor",
-        "Data de Cadastro",
-      ];
-      const linhas = clientesFiltrados.map((cliente) => [
-        cliente.razaoSocial,
-        cliente.responsavel ?? "",
-        cliente.cnpj,
-        cliente.telefone,
-        cliente.email,
-        estabelecimentosDoCliente(cliente)
-          .map((e) => e.nome)
-          .join(", "),
-        cliente.produtosInteresse
-          .map(normalizarProdutoInteresse)
-          .map((p) => {
-            const qtd = p.quantidade > 1 ? ` ×${p.quantidade}` : "";
-            const desconto = [
-              p.descontoDescricao,
-              p.prazoMeses ? labelPrazo(p.prazoMeses) : "",
-              p.descontoPercentual ? `-${formatarPercentual(p.descontoPercentual)}` : "",
-            ]
-              .filter(Boolean)
-              .join(", ");
-            return `${p.nome}${qtd}${desconto ? ` (${desconto})` : ""}`;
-          })
-          .join("; "),
-        formatarMoeda(valorTotalCliente(cliente.produtosInteresse)),
-        rotuloDesconto(cliente),
-        labelEstagio(cliente.estagio ?? "contato"),
-        cliente.dataFechamento ? new Date(cliente.dataFechamento).toLocaleDateString("pt-BR") : "",
-        cliente.observacoes ?? "",
-        cliente.cancelado ? "Sim" : "Não",
-        cliente.motivoCancelamento ?? "",
-        `${nomeVendedor(cliente.vendedorId)}${cliente.semVendedor ? " (sem comissão de vendedor)" : ""}`,
-        new Date(cliente.criadoEm).toLocaleDateString("pt-BR"),
-      ]);
-      await exportarPlanilha("clientes.xlsx", colunas, linhas);
+      await exportarPlanilhaSinergia(
+        `clientes-sinergia-${new Date().toLocaleDateString("sv-SE")}.xlsx`,
+        montarRelatorioClientes(clientesFiltrados, nomeVendedor, descricaoDosFiltros()),
+        "Exportar clientes"
+      );
+    } catch {
+      showAlert("Erro", "Não foi possível gerar a planilha. Tente novamente.");
     } finally {
       setExportando(false);
     }
