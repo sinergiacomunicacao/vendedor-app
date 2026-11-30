@@ -22,6 +22,11 @@ service cloud.firestore {
         .hasAny(["descontoAprovadoEm", "descontoAprovadoPor", "descontoAprovadoPorId"]);
     }
 
+    // Só o gestor marca um contrato como "sem vendedor" (sem a comissão dele).
+    function mexeNoSemVendedor() {
+      return request.resource.data.diff(resource.data).affectedKeys().hasAny(["semVendedor"]);
+    }
+
     match /clientes/{clienteId} {
       allow read: if contaAtiva()
         && (request.auth.uid == resource.data.vendedorId || isGestor());
@@ -30,10 +35,12 @@ service cloud.firestore {
       allow update: if contaAtiva()
         && (isGestor()
             || (request.auth.uid == resource.data.vendedorId
+                && !mexeNoSemVendedor()
                 && (!mexeNaAprovacao() || !("descontoAprovadoEm" in request.resource.data))));
       allow create: if contaAtiva()
         && request.auth.uid == request.resource.data.vendedorId
-        && !("descontoAprovadoEm" in request.resource.data);
+        && !("descontoAprovadoEm" in request.resource.data)
+        && (!("semVendedor" in request.resource.data) || isGestor());
     }
 
     // Espelho minimalista de clientes (razão social, CNPJ, vendedor) —

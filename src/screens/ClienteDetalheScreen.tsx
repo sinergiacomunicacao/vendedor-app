@@ -160,7 +160,7 @@ export default function ClienteDetalheScreen({ navigation, route }: Props) {
           onPress: async () => {
             setLiberandoProdutoId(chave);
             try {
-              await liberarProdutoCliente(cliente, produto.id, produto.estabelecimentoId ?? "");
+              await liberarProdutoCliente(cliente.id, produto.id, produto.estabelecimentoId ?? "");
             } catch {
               showAlert("Erro", "Não foi possível liberar o produto. Tente novamente.");
             } finally {
@@ -282,6 +282,12 @@ export default function ClienteDetalheScreen({ navigation, route }: Props) {
         <View style={styles.campo}>
           <Text style={styles.rotulo}>Responsável pelo contato</Text>
           <Text style={styles.valor}>{cliente.responsavel}</Text>
+        </View>
+      ) : null}
+      {gestor && cliente.semVendedor ? (
+        <View style={styles.campo}>
+          <Text style={styles.rotulo}>Comissão</Text>
+          <Text style={styles.valor}>Contrato sem vendedor (sem comissão de vendedor)</Text>
         </View>
       ) : null}
       <View style={styles.campo}>

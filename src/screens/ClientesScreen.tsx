@@ -118,6 +118,7 @@ export default function ClientesScreen({ navigation }: Props) {
         cliente.observacoes ?? "",
         gestor ? nomeVendedor(cliente.vendedorId) : "",
         cliente.cancelado ? "cancelado" : "",
+        gestor && cliente.semVendedor ? "sem vendedor" : "",
         statusDesconto(cliente) === "pendente" ? "desconto pendente aprovação" : "",
       ]
         .join(" ")
@@ -156,7 +157,12 @@ export default function ClientesScreen({ navigation }: Props) {
               </Text>
             </View>
           </View>
-          {gestor && <Text style={styles.detalheVendedor}>Vendedor: {nomeVendedor(item.vendedorId)}</Text>}
+          {gestor && (
+            <Text style={styles.detalheVendedor}>
+              Vendedor: {nomeVendedor(item.vendedorId)}
+              {item.semVendedor ? "  ·  sem comissão de vendedor" : ""}
+            </Text>
+          )}
           {alertaVencimento && <Text style={styles.alertaVencimento}>{alertaVencimento}</Text>}
           {statusDesconto(item) === "pendente" && (
             <Text style={styles.alertaDesconto}>Desconto aguardando aprovação do gestor</Text>

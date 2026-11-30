@@ -3,9 +3,10 @@ import { ActivityIndicator, FlatList, Pressable, StyleSheet, Text, View } from "
 import { useAuth } from "../contexts/AuthContext";
 import { ouvirMinhasComissoes, PapelComissao, ProjecaoComId } from "../services/comissoes";
 import { colors } from "../theme/colors";
+import { estadoDaParcela, EstadoParcela, rotuloMes, somarPorEstado } from "../utils/comissoes";
 import { formatarMoeda, formatarPercentual } from "../utils/format";
 
-type FiltroStatus = "todas" | "pagar" | "pagas";
+type FiltroStatus = "todas" | EstadoParcela;
 
 const ROTULO_MEU_PAPEL: Record<PapelComissao, string> = {
   vendedor: "Você fechou esta venda",
@@ -14,10 +15,16 @@ const ROTULO_MEU_PAPEL: Record<PapelComissao, string> = {
   agencia: "Agência",
 };
 
+const ROTULO_ESTADO: Record<EstadoParcela, string> = {
+  paga: "Recebida",
+  apagar: "A receber",
+  prevista: "Prevista",
+};
+
 const AVISO_SITUACAO = {
   ativo: "",
-  cancelado: "Contrato cancelado depois do pagamento",
-  reaberto: "Saiu de \"Contrato fechado\" depois do pagamento",
+  cancelado: "Contrato cancelado",
+  reaberto: "Saiu de \"Contrato fechado\"",
   excluido: "Ficha excluída",
 } as const;
 
@@ -30,54 +37,94 @@ export default function MinhasComissoesScreen() {
   const [linhas, setLinhas] = useState<ProjecaoComId[]>([]);
   const [carregando, setCarregando] = useState(true);
   const [status, setStatus] = useState<FiltroStatus>("todas");
+  const [abertas, setAbertas] = useState<string[]>([]);
 
   useEffect(() => {
     if (!user) return;
     return ouvirMinhasComissoes(user.uid, (lista) => {
-      setLinhas(lista);
+      // Linhas gravadas antes da comissão mensal não têm parcelas; somem até o
+      // app de um gestor atualizá-las.
+      setLinhas(lista.filter((l) => Array.isArray(l.parcelas)));
       setCarregando(false);
     });
   }, [user]);
 
-  // Mais recentes primeiro: pela data de fechamento, ou pelo pagamento.
+  // Contratos fechados mais recentemente primeiro.
   const ordenadas = useMemo(
-    () =>
-      [...linhas].sort(
-        (a, b) => (b.dataFechamento ?? b.pagaEm ?? 0) - (a.dataFechamento ?? a.pagaEm ?? 0)
-      ),
+    () => [...linhas].sort((a, b) => (b.parcelas[0]?.mes ?? 0) - (a.parcelas[0]?.mes ?? 0)),
     [linhas]
   );
 
-  const visiveis = ordenadas.filter((l) =>
-    status === "todas" ? true : status === "pagas" ? l.paga : !l.paga
+  const visiveis = ordenadas.filter(
+    (l) => status === "todas" || l.parcelas.some((p) => estadoDaParcela(p.paga, p.mes) === status)
   );
-  const totalAPagar = linhas.reduce((t, l) => (l.paga ? t : t + l.valor), 0);
-  const totalPago = linhas.reduce((t, l) => (l.paga ? t + l.valor : t), 0);
+  const totais = somarPorEstado(linhas.flatMap((l) => l.parcelas));
   const atualizadoEm = linhas.reduce((max, l) => Math.max(max, l.atualizadoEm ?? 0), 0);
+
+  function alternarMeses(id: string) {
+    setAbertas((atual) => (atual.includes(id) ? atual.filter((x) => x !== id) : [...atual, id]));
+  }
 
   function renderLinha({ item }: { item: ProjecaoComId }) {
     const aviso = AVISO_SITUACAO[item.situacao];
+    const doContrato = somarPorEstado(item.parcelas);
+    const pagas = item.parcelas.filter((p) => p.paga).length;
+    const referencia = item.parcelas.find((p) => !p.paga) ?? item.parcelas[item.parcelas.length - 1];
+    const aberta = abertas.includes(item.id);
+    const meses =
+      status === "todas"
+        ? item.parcelas
+        : item.parcelas.filter((p) => estadoDaParcela(p.paga, p.mes) === status);
     return (
       <View style={styles.card}>
         <View style={styles.cardTopo}>
           <Text style={styles.cardTitulo}>{item.razaoSocial}</Text>
-          <View style={[styles.selo, item.paga ? styles.seloPaga : styles.seloAPagar]}>
-            <Text style={styles.seloTexto}>{item.paga ? "Recebida" : "A receber"}</Text>
+          <View style={[styles.selo, pagas < item.parcelas.length ? styles.seloAPagar : styles.seloPaga]}>
+            <Text style={styles.seloTexto}>
+              {pagas}/{item.parcelas.length} {item.parcelas.length === 1 ? "recebida" : "recebidas"}
+            </Text>
           </View>
         </View>
         <Text style={styles.detalhe}>{ROTULO_MEU_PAPEL[item.papel]}</Text>
         {item.papel !== "vendedor" ? (
-          <Text style={styles.detalhe}>Vendedor: {item.vendedorNome}</Text>
-        ) : null}
-        {item.dataFechamento ? (
-          <Text style={styles.detalhe}>Fechado em {data(item.dataFechamento)}</Text>
+          <Text style={styles.detalhe}>
+            {item.vendedorNome ? `Vendedor: ${item.vendedorNome}` : "Contrato sem vendedor"}
+          </Text>
         ) : null}
         <Text style={styles.detalhe}>
-          {formatarPercentual(item.percentual)} de {formatarMoeda(item.base)}
+          {item.dataFechamento ? `Fechado em ${data(item.dataFechamento)}  ·  ` : ""}contrato de{" "}
+          {item.totalParcelas} {item.totalParcelas === 1 ? "mês" : "meses"}
         </Text>
-        <Text style={styles.comissao}>{formatarMoeda(item.valor)}</Text>
-        {item.paga && item.pagaEm ? <Text style={styles.pagoEm}>Paga em {data(item.pagaEm)}</Text> : null}
+        {referencia ? (
+          <>
+            <Text style={styles.detalhe}>
+              {formatarPercentual(referencia.percentual)} de {formatarMoeda(referencia.base)}
+            </Text>
+            <Text style={styles.comissao}>{formatarMoeda(referencia.valor)} por mês</Text>
+          </>
+        ) : null}
+        <Text style={styles.detalhe}>
+          A receber {formatarMoeda(doContrato.aPagar)}  ·  Previsto {formatarMoeda(doContrato.previsto)}  ·  Recebido{" "}
+          {formatarMoeda(doContrato.pago)}
+        </Text>
         {aviso ? <Text style={styles.aviso}>{aviso}</Text> : null}
+        <Pressable onPress={() => alternarMeses(item.id)} hitSlop={6}>
+          <Text style={styles.verMeses}>{aberta ? "Ocultar meses" : "Ver meses"}</Text>
+        </Pressable>
+        {aberta
+          ? meses.map((p) => (
+              <View key={p.numero} style={styles.parcela}>
+                <Text style={styles.parcelaTitulo}>
+                  {rotuloMes(p.mes)}  ·  {p.numero}/{item.totalParcelas}  ·  {formatarMoeda(p.valor)}
+                </Text>
+                <Text style={styles.parcelaEstado}>
+                  {p.paga && p.pagaEm
+                    ? `Recebida em ${data(p.pagaEm)}`
+                    : ROTULO_ESTADO[estadoDaParcela(p.paga, p.mes)]}
+                </Text>
+              </View>
+            ))
+          : null}
       </View>
     );
   }
@@ -85,14 +132,9 @@ export default function MinhasComissoesScreen() {
   return (
     <View style={styles.container}>
       <View style={styles.resumo}>
-        <View style={styles.resumoCaixa}>
-          <Text style={styles.resumoRotulo}>A receber</Text>
-          <Text style={[styles.resumoValor, { color: colors.primary }]}>{formatarMoeda(totalAPagar)}</Text>
-        </View>
-        <View style={styles.resumoCaixa}>
-          <Text style={styles.resumoRotulo}>Já recebido</Text>
-          <Text style={[styles.resumoValor, { color: colors.success }]}>{formatarMoeda(totalPago)}</Text>
-        </View>
+        <Caixa rotulo="A receber" valor={totais.aPagar} cor={colors.primary} />
+        <Caixa rotulo="Previsto" valor={totais.previsto} cor={colors.textMuted} />
+        <Caixa rotulo="Recebido" valor={totais.pago} cor={colors.success} />
       </View>
 
       {carregando ? (
@@ -104,12 +146,11 @@ export default function MinhasComissoesScreen() {
           renderItem={renderLinha}
           contentContainerStyle={styles.lista}
           ListHeaderComponent={
-            <View>
-              <View style={styles.chips}>
-                <Chip texto="Todas" ativo={status === "todas"} onPress={() => setStatus("todas")} />
-                <Chip texto="A receber" ativo={status === "pagar"} onPress={() => setStatus("pagar")} />
-                <Chip texto="Recebidas" ativo={status === "pagas"} onPress={() => setStatus("pagas")} />
-              </View>
+            <View style={styles.chips}>
+              <Chip texto="Todas" ativo={status === "todas"} onPress={() => setStatus("todas")} />
+              <Chip texto="A receber" ativo={status === "apagar"} onPress={() => setStatus("apagar")} />
+              <Chip texto="Previstas" ativo={status === "prevista"} onPress={() => setStatus("prevista")} />
+              <Chip texto="Recebidas" ativo={status === "paga"} onPress={() => setStatus("paga")} />
             </View>
           }
           ListFooterComponent={
@@ -141,9 +182,18 @@ function Chip({ texto, ativo, onPress }: { texto: string; ativo: boolean; onPres
   );
 }
 
+function Caixa({ rotulo, valor, cor }: { rotulo: string; valor: number; cor: string }) {
+  return (
+    <View style={styles.resumoCaixa}>
+      <Text style={styles.resumoRotulo}>{rotulo}</Text>
+      <Text style={[styles.resumoValor, { color: cor }]}>{formatarMoeda(valor)}</Text>
+    </View>
+  );
+}
+
 const styles = StyleSheet.create({
   container: { flex: 1, backgroundColor: colors.background },
-  resumo: { flexDirection: "row", gap: 10, paddingHorizontal: 20, paddingTop: 16 },
+  resumo: { flexDirection: "row", gap: 8, paddingHorizontal: 20, paddingTop: 16 },
   resumoCaixa: {
     flex: 1,
     minWidth: 0,
@@ -151,10 +201,10 @@ const styles = StyleSheet.create({
     borderRadius: 10,
     borderWidth: 1,
     borderColor: colors.border,
-    padding: 12,
+    padding: 10,
   },
   resumoRotulo: { fontSize: 12, fontFamily: "Prompt_500Medium", color: colors.textMuted },
-  resumoValor: { fontSize: 18, fontFamily: "Prompt_600SemiBold", marginTop: 2 },
+  resumoValor: { fontSize: 15, fontFamily: "Prompt_600SemiBold", marginTop: 2 },
   lista: { padding: 20, paddingBottom: 40 },
   chips: { flexDirection: "row", flexWrap: "wrap", gap: 6, marginBottom: 14 },
   chip: {
@@ -203,7 +253,10 @@ const styles = StyleSheet.create({
   seloPaga: { backgroundColor: colors.success + "33" },
   seloTexto: { fontSize: 12, fontFamily: "Prompt_600SemiBold", color: colors.primary },
   detalhe: { fontSize: 13, fontFamily: "Prompt_400Regular", color: colors.text, marginBottom: 2 },
-  comissao: { fontSize: 16, fontFamily: "Prompt_600SemiBold", color: colors.primary, marginTop: 4 },
-  pagoEm: { fontSize: 12, fontFamily: "Prompt_500Medium", color: colors.textMuted, marginTop: 4 },
+  comissao: { fontSize: 16, fontFamily: "Prompt_600SemiBold", color: colors.primary, marginVertical: 2 },
+  verMeses: { fontSize: 13, fontFamily: "Prompt_600SemiBold", color: colors.accent, marginTop: 8 },
+  parcela: { marginTop: 10, paddingLeft: 10, borderLeftWidth: 3, borderLeftColor: colors.border },
+  parcelaTitulo: { fontSize: 13, fontFamily: "Prompt_500Medium", color: colors.text },
+  parcelaEstado: { fontSize: 12, fontFamily: "Prompt_400Regular", color: colors.textMuted },
   aviso: { fontSize: 12, fontFamily: "Prompt_600SemiBold", color: colors.danger, marginTop: 4 },
 });

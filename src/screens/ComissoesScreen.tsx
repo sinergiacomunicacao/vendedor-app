@@ -16,30 +16,46 @@ import { useDadosComissao } from "../hooks/useDadosComissao";
 import {
   definirAgencia,
   definirPercentualDaComissao,
-  desfazerPagamentoComissao,
-  marcarComissaoPaga,
+  desfazerParcelaPaga,
+  marcarParcelaPaga,
   RegrasComissao,
   salvarRegras,
 } from "../services/comissoes";
 import { colors } from "../theme/colors";
 import {
   ContratoComissao,
+  estadoDaParcela,
+  EstadoParcela,
   LinhaComissao,
+  montarRelatorioPrevisao,
+  Parcela,
+  preverPorMes,
+  MesPrevisao,
   resumirPorBeneficiario,
   ResumoBeneficiario,
   ROTULO_PAPEL,
+  rotuloMes,
   SituacaoContrato,
+  totaisDasParcelas,
 } from "../utils/comissoes";
 import { showAlert } from "../utils/alert";
 import { formatarMoeda, formatarPercentual } from "../utils/format";
+import { exportarPastaDeTrabalho } from "../utils/planilha";
 
-type Aba = "resumo" | "contratos" | "regras";
-type FiltroStatus = "todas" | "pagar" | "pagas";
+type Aba = "resumo" | "contratos" | "previsao" | "regras";
+type FiltroStatus = "todas" | EstadoParcela;
+
+const ABAS: { id: Aba; label: string }[] = [
+  { id: "resumo", label: "Resumo" },
+  { id: "contratos", label: "Contratos" },
+  { id: "previsao", label: "Previsão" },
+  { id: "regras", label: "Regras" },
+];
 
 const ROTULO_SITUACAO: Record<SituacaoContrato, string> = {
   ativo: "",
-  cancelado: "Contrato cancelado depois do pagamento",
-  reaberto: "Saiu de \"Contrato fechado\" depois do pagamento",
+  cancelado: "Contrato cancelado: só aparece o que já foi pago",
+  reaberto: "Saiu de \"Contrato fechado\": só aparece o que já foi pago",
   excluido: "Ficha excluída",
 };
 
@@ -84,6 +100,10 @@ function paraFormulario(regras: RegrasComissao): FormularioRegras {
   };
 }
 
+function estadoDe(p: Parcela) {
+  return estadoDaParcela(Boolean(p.pagamento), p.mes);
+}
+
 export default function ComissoesScreen() {
   const { user } = useAuth();
   const { vendedores, estabelecimentos, regras, regrasCarregadas, clientesCarregados, contratos } =
@@ -93,6 +113,8 @@ export default function ComissoesScreen() {
   const [aba, setAba] = useState<Aba>("resumo");
   const [beneficiarioFiltro, setBeneficiarioFiltro] = useState<string | null>(null);
   const [status, setStatus] = useState<FiltroStatus>("todas");
+  const [abertas, setAbertas] = useState<string[]>([]);
+  const [exportando, setExportando] = useState(false);
 
   // Ajuste de percentual de uma comissão (uma por vez): "<clienteId>|<chave>".
   const [editandoId, setEditandoId] = useState<string | null>(null);
@@ -116,8 +138,8 @@ export default function ComissoesScreen() {
     () => todasLinhas.filter((l) => !beneficiarioFiltro || l.beneficiarioChave === beneficiarioFiltro),
     [todasLinhas, beneficiarioFiltro]
   );
-  const totalAPagar = doBeneficiario.reduce((t, l) => (l.pagamento ? t : t + l.valor), 0);
-  const totalPago = doBeneficiario.reduce((t, l) => (l.pagamento ? t + l.valor : t), 0);
+  const totais = useMemo(() => totaisDasParcelas(doBeneficiario.flatMap((l) => l.parcelas)), [doBeneficiario]);
+  const previsao = useMemo(() => preverPorMes(doBeneficiario), [doBeneficiario]);
 
   const contratosVisiveis = useMemo(() => {
     const semFiltros = !beneficiarioFiltro && status === "todas";
@@ -126,7 +148,7 @@ export default function ComissoesScreen() {
       const linhas = contrato.linhas.filter(
         (l) =>
           (!beneficiarioFiltro || l.beneficiarioChave === beneficiarioFiltro) &&
-          (status === "todas" ? true : status === "pagas" ? Boolean(l.pagamento) : !l.pagamento)
+          (status === "todas" || l.parcelas.some((p) => estadoDe(p) === status))
       );
       // Contrato fechado sem nenhuma comissão ainda aparece, para dar para
       // marcar "veio pela agência".
@@ -145,6 +167,10 @@ export default function ComissoesScreen() {
 
   function idDaLinha(l: LinhaComissao) {
     return `${l.clienteId}|${l.chave}`;
+  }
+
+  function alternarMeses(id: string) {
+    setAbertas((atual) => (atual.includes(id) ? atual.filter((x) => x !== id) : [...atual, id]));
   }
 
   function iniciarEdicao(linha: LinhaComissao) {
@@ -167,45 +193,49 @@ export default function ComissoesScreen() {
     }
   }
 
-  async function usarPercentualDasRegras(linha: LinhaComissao) {
+  async function usarPercentualDasRegras(clienteId: string, chave: string) {
     try {
-      await definirPercentualDaComissao(linha.clienteId, linha.chave, null);
+      await definirPercentualDaComissao(clienteId, chave, null);
       setEditandoId(null);
     } catch {
-      setErroEdicao("Não foi possível salvar. Tente novamente.");
+      showAlert("Erro", "Não foi possível salvar. Tente novamente.");
     }
   }
 
-  function pagar(contrato: ContratoComissao, linha: LinhaComissao) {
+  function pagar(contrato: ContratoComissao, linha: LinhaComissao, parcela: Parcela) {
+    const futura = estadoDe(parcela) === "prevista";
     showAlert(
-      "Marcar como paga",
-      `Comissão de ${formatarMoeda(linha.valor)} (${formatarPercentual(linha.percentual)} de ${formatarMoeda(
-        linha.base
-      )}) para ${linha.beneficiarioNome} (${ROTULO_PAPEL[linha.papel].toLowerCase()}), do contrato "${
-        contrato.razaoSocial
-      }"?`,
+      "Marcar mês como pago",
+      `Comissão de ${rotuloMes(parcela.mes)} (mês ${parcela.numero} de ${contrato.totalMeses}): ${formatarMoeda(
+        parcela.valor
+      )} (${formatarPercentual(parcela.percentual)} de ${formatarMoeda(parcela.base)}) para ${
+        linha.beneficiarioNome
+      }, do contrato "${contrato.razaoSocial}"?${futura ? "\n\nAtenção: esse mês ainda não chegou." : ""}`,
       [
         { text: "Cancelar", style: "cancel" },
         {
-          text: "Marcar como paga",
+          text: "Marcar como pago",
           onPress: async () => {
             try {
-              await marcarComissaoPaga(linha.clienteId, linha.chave, {
+              await marcarParcelaPaga(linha.clienteId, linha.chave, {
                 em: Date.now(),
                 porId: user?.uid ?? "",
                 por: user?.displayName ?? "",
-                base: linha.base,
-                percentual: linha.percentual,
-                valor: linha.valor,
+                base: parcela.base,
+                percentual: parcela.percentual,
+                valor: parcela.valor,
                 papel: linha.papel,
                 beneficiarioChave: linha.beneficiarioChave,
                 beneficiarioNome: linha.beneficiarioNome,
                 razaoSocial: contrato.razaoSocial,
                 vendedorId: contrato.vendedorId,
                 vendedorNome: contrato.vendedorNome,
+                parcela: parcela.numero,
+                totalParcelas: contrato.totalMeses,
+                mes: parcela.mes,
               });
             } catch {
-              showAlert("Erro", "Não foi possível marcar como paga. Tente novamente.");
+              showAlert("Erro", "Não foi possível marcar como pago. Tente novamente.");
             }
           },
         },
@@ -213,10 +243,12 @@ export default function ComissoesScreen() {
     );
   }
 
-  function desfazer(contrato: ContratoComissao, linha: LinhaComissao) {
+  function desfazer(contrato: ContratoComissao, linha: LinhaComissao, parcela: Parcela) {
     showAlert(
       "Desfazer pagamento",
-      `A comissão de ${formatarMoeda(linha.valor)} de ${linha.beneficiarioNome}, do contrato "${contrato.razaoSocial}", volta para "A pagar".`,
+      `A comissão de ${rotuloMes(parcela.mes)}, ${formatarMoeda(parcela.valor)} de ${
+        linha.beneficiarioNome
+      } (contrato "${contrato.razaoSocial}"), volta para não paga.`,
       [
         { text: "Cancelar", style: "cancel" },
         {
@@ -224,7 +256,7 @@ export default function ComissoesScreen() {
           style: "destructive",
           onPress: async () => {
             try {
-              await desfazerPagamentoComissao(linha.clienteId, linha.chave);
+              await desfazerParcelaPaga(linha.clienteId, linha.chave, parcela.numero);
             } catch {
               showAlert("Erro", "Não foi possível desfazer. Tente novamente.");
             }
@@ -236,10 +268,10 @@ export default function ComissoesScreen() {
 
   async function alternarAgencia(contrato: ContratoComissao) {
     const novoValor = !contrato.veioPelaAgencia;
-    if (!novoValor && contrato.linhas.some((l) => l.papel === "agencia" && l.pagamento)) {
+    if (!novoValor && contrato.linhas.some((l) => l.papel === "agencia" && l.parcelas.some((p) => p.pagamento))) {
       showAlert(
         "Comissão da agência já paga",
-        "Desfaça o pagamento da agência antes de desmarcar \"Veio pela agência\"."
+        "Desfaça os pagamentos da agência antes de desmarcar \"Veio pela agência\"."
       );
       return;
     }
@@ -247,6 +279,21 @@ export default function ComissoesScreen() {
       await definirAgencia(contrato.clienteId, novoValor);
     } catch {
       showAlert("Erro", "Não foi possível salvar. Tente novamente.");
+    }
+  }
+
+  async function exportar() {
+    setExportando(true);
+    try {
+      await exportarPastaDeTrabalho(
+        "previsao-comissoes.xlsx",
+        montarRelatorioPrevisao(contratos, beneficiarioFiltro),
+        "Exportar previsão de comissões"
+      );
+    } catch {
+      showAlert("Erro", "Não foi possível gerar o relatório. Tente novamente.");
+    } finally {
+      setExportando(false);
     }
   }
 
@@ -282,7 +329,7 @@ export default function ComissoesScreen() {
     setSalvandoRegras(true);
     try {
       await salvarRegras(novas);
-      setMensagemRegras("Regras salvas. As comissões ainda não pagas já usam os novos percentuais.");
+      setMensagemRegras("Regras salvas. Os meses ainda não pagos já usam os novos percentuais.");
     } catch {
       setErroRegras("Não foi possível salvar. Tente novamente.");
     } finally {
@@ -295,36 +342,76 @@ export default function ComissoesScreen() {
     setMensagemRegras("");
   }
 
+  function renderParcela(contrato: ContratoComissao, linha: LinhaComissao, parcela: Parcela) {
+    const estado = estadoDe(parcela);
+    return (
+      <View key={parcela.numero} style={styles.parcela}>
+        <View style={styles.parcelaInfo}>
+          <Text style={styles.parcelaTitulo}>
+            {rotuloMes(parcela.mes)}  ·  {parcela.numero}/{contrato.totalMeses}  ·  {formatarMoeda(parcela.valor)}
+          </Text>
+          <Text
+            style={[
+              styles.parcelaEstado,
+              estado === "paga" && { color: colors.success },
+              estado === "apagar" && { color: colors.primary },
+            ]}
+          >
+            {parcela.pagamento
+              ? `Paga em ${data(parcela.pagamento.em)}${parcela.pagamento.por ? ` por ${parcela.pagamento.por}` : ""}`
+              : estado === "apagar"
+                ? "A pagar"
+                : "Prevista"}
+          </Text>
+          {parcela.naoSeAplicaMais ? (
+            <Text style={styles.aviso}>Não se aplica mais: a regra ou o contrato mudou depois do pagamento.</Text>
+          ) : null}
+          {parcela.valorMudouDepoisDePagar ? (
+            <Text style={styles.aviso}>O valor do mês mudou depois do pagamento.</Text>
+          ) : null}
+        </View>
+        {parcela.pagamento ? (
+          <Pressable onPress={() => desfazer(contrato, linha, parcela)} hitSlop={6}>
+            <Text style={styles.acaoExcluir}>Desfazer</Text>
+          </Pressable>
+        ) : (
+          <Pressable onPress={() => pagar(contrato, linha, parcela)} hitSlop={6}>
+            <Text style={styles.acaoEditar}>Pagar</Text>
+          </Pressable>
+        )}
+      </View>
+    );
+  }
+
   function renderLinha(contrato: ContratoComissao, linha: LinhaComissao) {
-    const editando = editandoId === idDaLinha(linha);
-    const paga = Boolean(linha.pagamento);
+    const id = idDaLinha(linha);
+    const editando = editandoId === id;
+    const aberta = abertas.includes(id);
+    const doLinha = totaisDasParcelas(linha.parcelas);
+    const pagas = linha.parcelas.filter((p) => p.pagamento).length;
+    const proxima = linha.parcelas.find((p) => estadoDe(p) === "apagar");
+    const referencia = linha.parcelas.find((p) => !p.pagamento) ?? linha.parcelas[linha.parcelas.length - 1];
+    const temEmAberto = linha.parcelas.some((p) => !p.pagamento);
+    const visiveis = status === "todas" ? linha.parcelas : linha.parcelas.filter((p) => estadoDe(p) === status);
     return (
       <View key={linha.chave} style={styles.linha}>
         <View style={styles.linhaTopo}>
           <Text style={styles.linhaNome}>{linha.beneficiarioNome}</Text>
-          <View style={[styles.selo, paga ? styles.seloPaga : styles.seloAPagar]}>
-            <Text style={styles.seloTexto}>{paga ? "Paga" : "A pagar"}</Text>
+          <View style={[styles.selo, temEmAberto ? styles.seloAPagar : styles.seloPaga]}>
+            <Text style={styles.seloTexto}>
+              {pagas}/{linha.parcelas.length} {linha.parcelas.length === 1 ? "paga" : "pagas"}
+            </Text>
           </View>
         </View>
         <Text style={styles.detalhe}>
-          {ROTULO_PAPEL[linha.papel]}
-          {"  ·  "}
-          {formatarPercentual(linha.percentual)} de {formatarMoeda(linha.base)}
-          {linha.percentualProprio && !paga ? "  (ajustado)" : ""}
+          {ROTULO_PAPEL[linha.papel]}  ·  {formatarPercentual(referencia.percentual)}
+          {linha.percentualProprio ? "  (ajustado)" : ""}
         </Text>
-        <Text style={styles.comissao}>{formatarMoeda(linha.valor)}</Text>
-        {linha.pagamento ? (
-          <Text style={styles.pagoEm}>
-            Paga em {data(linha.pagamento.em)}
-            {linha.pagamento.por ? ` por ${linha.pagamento.por}` : ""}
-          </Text>
-        ) : null}
-        {linha.naoSeAplicaMais ? (
-          <Text style={styles.aviso}>Não se aplica mais: a regra ou o contrato mudou depois do pagamento.</Text>
-        ) : null}
-        {linha.valorMudouDepoisDePagar ? (
-          <Text style={styles.aviso}>O valor do contrato mudou depois do pagamento.</Text>
-        ) : null}
+        <Text style={styles.comissao}>{formatarMoeda(referencia.valor)} por mês</Text>
+        <Text style={styles.detalhe}>
+          A pagar {formatarMoeda(doLinha.aPagar)}  ·  Previsto {formatarMoeda(doLinha.previsto)}  ·  Pago{" "}
+          {formatarMoeda(doLinha.pago)}
+        </Text>
 
         {editando ? (
           <View style={styles.edicao}>
@@ -336,13 +423,14 @@ export default function ComissoesScreen() {
               onChangeText={setPercentualEdicao}
               autoFocus
             />
+            <Text style={styles.dica}>Vale para os meses ainda não pagos deste contrato.</Text>
             {erroEdicao ? <Text style={styles.erro}>{erroEdicao}</Text> : null}
             <View style={styles.acoes}>
               <Pressable onPress={() => salvarPercentualDaLinha(linha)}>
                 <Text style={styles.acaoSalvar}>Salvar</Text>
               </Pressable>
               {linha.percentualProprio ? (
-                <Pressable onPress={() => usarPercentualDasRegras(linha)}>
+                <Pressable onPress={() => usarPercentualDasRegras(linha.clienteId, linha.chave)}>
                   <Text style={styles.acaoEditar}>Usar o das regras</Text>
                 </Pressable>
               ) : null}
@@ -353,22 +441,22 @@ export default function ComissoesScreen() {
           </View>
         ) : (
           <View style={styles.acoes}>
-            {paga ? (
-              <Pressable onPress={() => desfazer(contrato, linha)}>
-                <Text style={styles.acaoExcluir}>Desfazer pagamento</Text>
+            {proxima ? (
+              <Pressable style={styles.botaoPagar} onPress={() => pagar(contrato, linha, proxima)}>
+                <Text style={styles.botaoPagarTexto}>Pagar {rotuloMes(proxima.mes)}</Text>
               </Pressable>
-            ) : (
-              <>
-                <Pressable style={styles.botaoPagar} onPress={() => pagar(contrato, linha)}>
-                  <Text style={styles.botaoPagarTexto}>Marcar como paga</Text>
-                </Pressable>
-                <Pressable onPress={() => iniciarEdicao(linha)}>
-                  <Text style={styles.acaoEditar}>Ajustar %</Text>
-                </Pressable>
-              </>
-            )}
+            ) : null}
+            <Pressable onPress={() => alternarMeses(id)}>
+              <Text style={styles.acaoEditar}>{aberta ? "Ocultar meses" : "Ver meses"}</Text>
+            </Pressable>
+            {contrato.situacao === "ativo" && temEmAberto ? (
+              <Pressable onPress={() => iniciarEdicao(linha)}>
+                <Text style={styles.acaoEditar}>Ajustar %</Text>
+              </Pressable>
+            ) : null}
           </View>
         )}
+        {aberta ? visiveis.map((p) => renderParcela(contrato, linha, p)) : null}
       </View>
     );
   }
@@ -376,18 +464,32 @@ export default function ComissoesScreen() {
   function renderContrato({ item }: { item: { contrato: ContratoComissao; linhas: LinhaComissao[] } }) {
     const { contrato, linhas } = item;
     const aviso = ROTULO_SITUACAO[contrato.situacao];
+    const ativo = contrato.situacao === "ativo";
     return (
       <View style={styles.card}>
         <Text style={styles.cardTitulo}>{contrato.razaoSocial}</Text>
         <Text style={styles.detalhe}>
-          Vendedor: {contrato.vendedorNome}
+          {contrato.semVendedor
+            ? `Sem vendedor (cadastrado por ${contrato.vendedorNome})`
+            : `Vendedor: ${contrato.vendedorNome}`}
           {contrato.dataFechamento ? `  ·  Fechado em ${data(contrato.dataFechamento)}` : ""}
         </Text>
         {contrato.situacao !== "excluido" ? (
-          <Text style={styles.detalhe}>Valor do contrato: {formatarMoeda(contrato.valorTotal)}</Text>
+          <Text style={styles.detalhe}>
+            {formatarMoeda(contrato.valorMensal)} por mês  ·  contrato de {contrato.totalMeses}{" "}
+            {contrato.totalMeses === 1 ? "mês" : "meses"}
+          </Text>
         ) : null}
         {aviso ? <Text style={styles.aviso}>{aviso}</Text> : null}
-        {contrato.situacao === "ativo" ? (
+        {ativo && !contrato.dataFechamento ? (
+          <Text style={styles.aviso}>Sem data de fechamento: os meses contam a partir do cadastro.</Text>
+        ) : null}
+        {ativo && contrato.semPrazo ? (
+          <Text style={styles.aviso}>
+            Há produto sem tempo de contrato (conta só 1 mês). Preencha os meses na ficha do cliente.
+          </Text>
+        ) : null}
+        {ativo ? (
           <Pressable style={styles.agencia} onPress={() => alternarAgencia(contrato)}>
             <View style={[styles.caixa, contrato.veioPelaAgencia && styles.caixaMarcada]}>
               {contrato.veioPelaAgencia ? <Text style={styles.caixaVisto}>✓</Text> : null}
@@ -395,6 +497,16 @@ export default function ComissoesScreen() {
             <Text style={styles.agenciaTexto}>Cliente veio pela {regras.agenciaNome || "agência"}</Text>
           </Pressable>
         ) : null}
+        {contrato.zeradas.map((z) => (
+          <View key={z.chave} style={styles.zerada}>
+            <Text style={styles.zeradaTexto}>
+              {z.beneficiarioNome} ({ROTULO_PAPEL[z.papel].toLowerCase()}) está com 0% neste contrato.
+            </Text>
+            <Pressable onPress={() => usarPercentualDasRegras(contrato.clienteId, z.chave)} hitSlop={6}>
+              <Text style={styles.acaoEditar}>Restaurar</Text>
+            </Pressable>
+          </View>
+        ))}
         {linhas.length === 0 ? (
           <Text style={styles.semLinhas}>
             Nenhuma comissão neste contrato. Defina percentuais na aba Regras.
@@ -413,24 +525,44 @@ export default function ComissoesScreen() {
         <Text style={styles.detalhe}>
           {item.papeis.map((p) => ROTULO_PAPEL[p]).join("  ·  ")}
           {"  ·  "}
-          {item.quantidade} comiss{item.quantidade === 1 ? "ão" : "ões"}
+          {item.contratos} contrato{item.contratos === 1 ? "" : "s"}
         </Text>
         <View style={styles.resumoLinha}>
-          <View style={styles.resumoCol}>
-            <Text style={styles.resumoRotulo}>A pagar</Text>
-            <Text style={[styles.resumoValorPequeno, { color: colors.primary }]}>{formatarMoeda(item.aPagar)}</Text>
-          </View>
-          <View style={styles.resumoCol}>
-            <Text style={styles.resumoRotulo}>Pagas</Text>
-            <Text style={[styles.resumoValorPequeno, { color: colors.success }]}>{formatarMoeda(item.pago)}</Text>
-          </View>
+          <Valor rotulo="A pagar" valor={item.aPagar} cor={colors.primary} />
+          <Valor rotulo="Previsto" valor={item.previsto} cor={colors.textMuted} />
+          <Valor rotulo="Pago" valor={item.pago} cor={colors.success} />
         </View>
         <Text style={styles.verContratos}>Ver contratos ›</Text>
       </Pressable>
     );
   }
 
-  const cabecalhoContratos = (
+  function renderMes({ item }: { item: MesPrevisao }) {
+    const estado = estadoDaParcela(false, item.mes);
+    return (
+      <View style={styles.card}>
+        <View style={styles.linhaTopo}>
+          <Text style={styles.linhaNome}>{rotuloMes(item.mes)}</Text>
+          <Text style={styles.mesTotal}>{formatarMoeda(item.total)}</Text>
+        </View>
+        <Text style={styles.dica}>
+          {item.aberto === 0
+            ? "Tudo pago"
+            : `${estado === "apagar" ? "A pagar" : "Previsto"} ${formatarMoeda(item.aberto)}${
+                item.pago > 0 ? `  ·  pago ${formatarMoeda(item.pago)}` : ""
+              }`}
+        </Text>
+        {item.beneficiarios.map((b) => (
+          <View key={b.chave} style={styles.mesBeneficiario}>
+            <Text style={styles.mesBeneficiarioNome}>{b.nome}</Text>
+            <Text style={styles.mesBeneficiarioValor}>{formatarMoeda(b.total)}</Text>
+          </View>
+        ))}
+      </View>
+    );
+  }
+
+  const chipsBeneficiario = (
     <View>
       <Text style={styles.rotuloFiltro}>Quem recebe</Text>
       <View style={styles.chips}>
@@ -444,12 +576,41 @@ export default function ComissoesScreen() {
           />
         ))}
       </View>
+    </View>
+  );
+
+  const cabecalhoContratos = (
+    <View>
+      {chipsBeneficiario}
       <Text style={styles.rotuloFiltro}>Situação</Text>
       <View style={styles.chips}>
         <Chip texto="Todas" ativo={status === "todas"} onPress={() => setStatus("todas")} />
-        <Chip texto="A pagar" ativo={status === "pagar"} onPress={() => setStatus("pagar")} />
-        <Chip texto="Pagas" ativo={status === "pagas"} onPress={() => setStatus("pagas")} />
+        <Chip texto="A pagar" ativo={status === "apagar"} onPress={() => setStatus("apagar")} />
+        <Chip texto="Previstas" ativo={status === "prevista"} onPress={() => setStatus("prevista")} />
+        <Chip texto="Pagas" ativo={status === "paga"} onPress={() => setStatus("paga")} />
       </View>
+    </View>
+  );
+
+  const cabecalhoPrevisao = (
+    <View>
+      <Text style={styles.ajuda}>
+        Comissão mês a mês até o fim de cada contrato. Ainda falta pagar{" "}
+        {formatarMoeda(totais.aPagar + totais.previsto)}
+        {beneficiarioFiltro ? " para quem está selecionado" : ""}.
+      </Text>
+      {chipsBeneficiario}
+      <Pressable
+        style={[styles.botaoLargo, (exportando || previsao.length === 0) && styles.botaoDesabilitado]}
+        onPress={exportar}
+        disabled={exportando || previsao.length === 0}
+      >
+        {exportando ? (
+          <ActivityIndicator color={colors.surface} />
+        ) : (
+          <Text style={styles.botaoPagarTexto}>Exportar relatório (Excel)</Text>
+        )}
+      </Pressable>
     </View>
   );
 
@@ -460,13 +621,16 @@ export default function ComissoesScreen() {
   const abaRegras = form ? (
     <ScrollView contentContainerStyle={styles.lista} keyboardShouldPersistTaps="handled">
       <Text style={styles.ajuda}>
-        Percentuais aplicados sobre o valor do contrato. Cada contrato fechado gera uma comissão para cada
-        um destes. Em cada contrato você ainda pode ajustar o percentual.
+        Percentuais aplicados sobre o valor mensal do contrato, em cada mês. Em cada contrato você ainda
+        pode ajustar o percentual.
       </Text>
 
       <View style={styles.card}>
         <Text style={styles.cardTitulo}>Vendedor que fechou a venda</Text>
-        <Text style={styles.detalhe}>Vale para todos os vendedores.</Text>
+        <Text style={styles.detalhe}>
+          Vale para todos os vendedores. Contratos marcados "sem vendedor" no cadastro não geram essa
+          comissão.
+        </Text>
         <CampoPercentual valor={form.vendedor} onChange={(v) => editarForm({ vendedor: v })} />
       </View>
 
@@ -529,7 +693,7 @@ export default function ComissoesScreen() {
       <View style={styles.card}>
         <Text style={styles.cardTitulo}>Agência</Text>
         <Text style={styles.detalhe}>
-          Recebe quando o contrato é marcado como "veio pela agência", sobre o valor total.
+          Recebe quando o contrato é marcado como "veio pela agência", sobre o valor mensal do contrato.
         </Text>
         <TextInput
           style={[styles.input, { marginTop: 10 }]}
@@ -542,7 +706,7 @@ export default function ComissoesScreen() {
 
       {erroRegras ? <Text style={styles.erro}>{erroRegras}</Text> : null}
       {mensagemRegras ? <Text style={styles.sucesso}>{mensagemRegras}</Text> : null}
-      <Pressable style={styles.botaoSalvarRegras} onPress={handleSalvarRegras} disabled={salvandoRegras}>
+      <Pressable style={styles.botaoLargo} onPress={handleSalvarRegras} disabled={salvandoRegras}>
         {salvandoRegras ? (
           <ActivityIndicator color={colors.surface} />
         ) : (
@@ -554,28 +718,28 @@ export default function ComissoesScreen() {
     <ActivityIndicator style={{ marginTop: 30 }} color={colors.primary} />
   );
 
+  const semContratos = (
+    <Text style={styles.vazio}>
+      Nenhuma comissão ainda. Quando um cliente for para "Contrato fechado", as comissões aparecem aqui
+      (confira os percentuais na aba Regras).
+    </Text>
+  );
+
   return (
     <KeyboardAvoidingView
       style={styles.container}
       behavior={Platform.OS === "ios" ? "padding" : undefined}
     >
       <View style={styles.resumoTotais}>
-        <View style={styles.resumoCaixa}>
-          <Text style={styles.resumoRotulo}>A pagar</Text>
-          <Text style={[styles.resumoValor, { color: colors.primary }]}>{formatarMoeda(totalAPagar)}</Text>
-        </View>
-        <View style={styles.resumoCaixa}>
-          <Text style={styles.resumoRotulo}>Pagas</Text>
-          <Text style={[styles.resumoValor, { color: colors.success }]}>{formatarMoeda(totalPago)}</Text>
-        </View>
+        <Caixa rotulo="A pagar" valor={totais.aPagar} cor={colors.primary} />
+        <Caixa rotulo="Previsto" valor={totais.previsto} cor={colors.textMuted} />
+        <Caixa rotulo="Pago" valor={totais.pago} cor={colors.success} />
       </View>
 
       <View style={styles.abas}>
-        {(["resumo", "contratos", "regras"] as Aba[]).map((a) => (
-          <Pressable key={a} style={[styles.aba, aba === a && styles.abaAtiva]} onPress={() => setAba(a)}>
-            <Text style={[styles.abaTexto, aba === a && styles.abaTextoAtivo]}>
-              {a === "resumo" ? "Resumo" : a === "contratos" ? "Contratos" : "Regras"}
-            </Text>
+        {ABAS.map((a) => (
+          <Pressable key={a.id} style={[styles.aba, aba === a.id && styles.abaAtiva]} onPress={() => setAba(a.id)}>
+            <Text style={[styles.abaTexto, aba === a.id && styles.abaTextoAtivo]}>{a.label}</Text>
           </Pressable>
         ))}
       </View>
@@ -590,15 +754,11 @@ export default function ComissoesScreen() {
           contentContainerStyle={styles.lista}
           ListHeaderComponent={
             <Text style={styles.ajuda}>
-              Quanto cada pessoa e cada estabelecimento tem a receber e já recebeu. Toque para ver os contratos.
+              "A pagar" são os meses que já chegaram e não foram pagos; "Previsto", os meses futuros até o
+              fim dos contratos. Toque para ver os contratos.
             </Text>
           }
-          ListEmptyComponent={
-            <Text style={styles.vazio}>
-              Nenhuma comissão ainda. Quando um cliente for para "Contrato fechado", as comissões aparecem aqui
-              (confira os percentuais na aba Regras).
-            </Text>
-          }
+          ListEmptyComponent={semContratos}
         />
       ) : aba === "contratos" ? (
         <FlatList
@@ -610,11 +770,18 @@ export default function ComissoesScreen() {
           ListHeaderComponent={cabecalhoContratos}
           ListEmptyComponent={
             <Text style={styles.vazio}>
-              {contratos.length === 0
-                ? "Nenhum contrato fechado ainda."
-                : "Nenhum contrato nesse filtro."}
+              {contratos.length === 0 ? "Nenhum contrato fechado ainda." : "Nenhum contrato nesse filtro."}
             </Text>
           }
+        />
+      ) : aba === "previsao" ? (
+        <FlatList
+          data={previsao}
+          keyExtractor={(m) => String(m.mes)}
+          renderItem={renderMes}
+          contentContainerStyle={styles.lista}
+          ListHeaderComponent={cabecalhoPrevisao}
+          ListEmptyComponent={semContratos}
         />
       ) : (
         abaRegras
@@ -628,6 +795,24 @@ function Chip({ texto, ativo, onPress }: { texto: string; ativo: boolean; onPres
     <Pressable style={[styles.chip, ativo && styles.chipAtivo]} onPress={onPress}>
       <Text style={[styles.chipTexto, ativo && styles.chipTextoAtivo]}>{texto}</Text>
     </Pressable>
+  );
+}
+
+function Caixa({ rotulo, valor, cor }: { rotulo: string; valor: number; cor: string }) {
+  return (
+    <View style={styles.resumoCaixa}>
+      <Text style={styles.resumoRotulo}>{rotulo}</Text>
+      <Text style={[styles.resumoValor, { color: cor }]}>{formatarMoeda(valor)}</Text>
+    </View>
+  );
+}
+
+function Valor({ rotulo, valor, cor }: { rotulo: string; valor: number; cor: string }) {
+  return (
+    <View>
+      <Text style={styles.resumoRotulo}>{rotulo}</Text>
+      <Text style={[styles.resumoValor, { color: cor }]}>{formatarMoeda(valor)}</Text>
+    </View>
   );
 }
 
@@ -648,7 +833,7 @@ function CampoPercentual({ valor, onChange }: { valor: string; onChange: (v: str
 
 const styles = StyleSheet.create({
   container: { flex: 1, backgroundColor: colors.background },
-  resumoTotais: { flexDirection: "row", gap: 10, paddingHorizontal: 20, paddingTop: 16 },
+  resumoTotais: { flexDirection: "row", gap: 8, paddingHorizontal: 20, paddingTop: 16 },
   resumoCaixa: {
     flex: 1,
     minWidth: 0,
@@ -656,13 +841,11 @@ const styles = StyleSheet.create({
     borderRadius: 10,
     borderWidth: 1,
     borderColor: colors.border,
-    padding: 12,
+    padding: 10,
   },
   resumoRotulo: { fontSize: 12, fontFamily: "Prompt_500Medium", color: colors.textMuted },
-  resumoValor: { fontSize: 18, fontFamily: "Prompt_600SemiBold", marginTop: 2 },
-  resumoValorPequeno: { fontSize: 16, fontFamily: "Prompt_600SemiBold", marginTop: 2 },
-  resumoLinha: { flexDirection: "row", gap: 20, marginTop: 8 },
-  resumoCol: { minWidth: 0 },
+  resumoValor: { fontSize: 15, fontFamily: "Prompt_600SemiBold", marginTop: 2 },
+  resumoLinha: { flexDirection: "row", flexWrap: "wrap", gap: 20, marginTop: 8 },
   verContratos: {
     alignSelf: "flex-end",
     fontSize: 12,
@@ -682,7 +865,7 @@ const styles = StyleSheet.create({
   },
   aba: { flex: 1, paddingVertical: 10, alignItems: "center" },
   abaAtiva: { backgroundColor: colors.primary },
-  abaTexto: { fontSize: 14, fontFamily: "Prompt_500Medium", color: colors.textMuted },
+  abaTexto: { fontSize: 13, fontFamily: "Prompt_500Medium", color: colors.textMuted },
   abaTextoAtivo: { color: colors.surface, fontFamily: "Prompt_600SemiBold" },
   lista: { padding: 20, paddingBottom: 40 },
   ajuda: {
@@ -692,6 +875,7 @@ const styles = StyleSheet.create({
     marginBottom: 14,
     lineHeight: 18,
   },
+  dica: { fontSize: 12, fontFamily: "Prompt_400Regular", color: colors.textMuted, marginTop: 2 },
   rotuloFiltro: {
     fontSize: 11,
     fontFamily: "Prompt_600SemiBold",
@@ -742,6 +926,8 @@ const styles = StyleSheet.create({
   },
   caixaMarcada: { backgroundColor: colors.accent, borderColor: colors.accent },
   caixaVisto: { color: colors.surface, fontSize: 14, fontFamily: "Prompt_600SemiBold" },
+  zerada: { flexDirection: "row", alignItems: "center", gap: 10, marginTop: 10 },
+  zeradaTexto: { flex: 1, fontSize: 12, fontFamily: "Prompt_400Regular", color: colors.textMuted },
   semLinhas: {
     fontSize: 13,
     fontFamily: "Prompt_400Regular",
@@ -767,8 +953,31 @@ const styles = StyleSheet.create({
   seloAPagar: { backgroundColor: colors.warning + "33" },
   seloPaga: { backgroundColor: colors.success + "33" },
   seloTexto: { fontSize: 12, fontFamily: "Prompt_600SemiBold", color: colors.primary },
-  comissao: { fontSize: 15, fontFamily: "Prompt_600SemiBold", color: colors.primary, marginTop: 2 },
-  pagoEm: { fontSize: 12, fontFamily: "Prompt_500Medium", color: colors.textMuted, marginTop: 4 },
+  comissao: { fontSize: 15, fontFamily: "Prompt_600SemiBold", color: colors.primary, marginVertical: 2 },
+  parcela: {
+    flexDirection: "row",
+    alignItems: "center",
+    gap: 10,
+    marginTop: 10,
+    paddingLeft: 10,
+    borderLeftWidth: 3,
+    borderLeftColor: colors.border,
+  },
+  parcelaInfo: { flex: 1, minWidth: 0 },
+  parcelaTitulo: { fontSize: 13, fontFamily: "Prompt_500Medium", color: colors.text },
+  parcelaEstado: { fontSize: 12, fontFamily: "Prompt_400Regular", color: colors.textMuted },
+  mesTotal: { fontSize: 15, fontFamily: "Prompt_600SemiBold", color: colors.primary },
+  mesBeneficiario: {
+    flexDirection: "row",
+    justifyContent: "space-between",
+    gap: 10,
+    marginTop: 8,
+    paddingTop: 8,
+    borderTopWidth: 1,
+    borderTopColor: colors.border,
+  },
+  mesBeneficiarioNome: { flex: 1, fontSize: 13, fontFamily: "Prompt_400Regular", color: colors.text },
+  mesBeneficiarioValor: { fontSize: 13, fontFamily: "Prompt_500Medium", color: colors.text },
   aviso: { fontSize: 12, fontFamily: "Prompt_600SemiBold", color: colors.danger, marginTop: 4 },
   edicao: { marginTop: 12, gap: 8 },
   input: {
@@ -801,13 +1010,15 @@ const styles = StyleSheet.create({
     paddingHorizontal: 16,
   },
   botaoPagarTexto: { color: colors.surface, fontFamily: "Prompt_600SemiBold", fontSize: 13 },
-  botaoSalvarRegras: {
+  botaoLargo: {
     backgroundColor: colors.primary,
     borderRadius: 8,
     padding: 14,
     alignItems: "center",
-    marginTop: 10,
+    marginTop: 4,
+    marginBottom: 14,
   },
+  botaoDesabilitado: { opacity: 0.4 },
   acaoEditar: { color: colors.accent, fontFamily: "Prompt_600SemiBold", fontSize: 13 },
   acaoExcluir: { color: colors.danger, fontFamily: "Prompt_600SemiBold", fontSize: 13 },
   acaoSalvar: { color: colors.success, fontFamily: "Prompt_600SemiBold", fontSize: 13 },

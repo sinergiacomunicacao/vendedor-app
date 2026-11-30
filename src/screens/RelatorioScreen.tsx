@@ -174,7 +174,7 @@ export default function RelatorioScreen({ navigation }: Props) {
         cliente.observacoes ?? "",
         cliente.cancelado ? "Sim" : "Não",
         cliente.motivoCancelamento ?? "",
-        nomeVendedor(cliente.vendedorId),
+        `${nomeVendedor(cliente.vendedorId)}${cliente.semVendedor ? " (sem comissão de vendedor)" : ""}`,
         new Date(cliente.criadoEm).toLocaleDateString("pt-BR"),
       ]);
       await exportarPlanilha("clientes.xlsx", colunas, linhas);

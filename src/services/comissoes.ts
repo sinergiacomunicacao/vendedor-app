@@ -41,8 +41,10 @@ export const REGRAS_PADRAO: RegrasComissao = {
   agenciaPercentual: 20,
 };
 
-// Foto do que foi pago. Guarda também quem é o cliente e o beneficiário, para o
-// histórico continuar legível mesmo se a ficha ou as regras mudarem depois.
+// A comissão é mensal: o valor da ficha é por mês e cada mês do contrato é uma
+// parcela, paga separadamente. Isto é a foto da parcela paga; guarda também quem
+// é o cliente e o beneficiário, para o histórico continuar legível mesmo se a
+// ficha ou as regras mudarem depois.
 export type PagamentoComissao = {
   em: number;
   porId: string;
@@ -56,6 +58,11 @@ export type PagamentoComissao = {
   razaoSocial: string;
   vendedorId: string;
   vendedorNome: string;
+  // Número do mês dentro do contrato (1, 2, ...), total de meses e o mês de
+  // referência (1º dia).
+  parcela: number;
+  totalParcelas: number;
+  mes: number;
 };
 
 // Um documento por cliente (mesmo id da ficha). Cada comissão do contrato tem
@@ -66,7 +73,8 @@ export type RegistroComissao = {
   agencia?: boolean;
   // Ajuste de percentual só deste contrato, por chave.
   percentuais?: Record<string, number>;
-  pagamentos?: Record<string, PagamentoComissao>;
+  // Parcelas pagas: chave -> número da parcela -> foto do pagamento.
+  pagamentos?: Record<string, Record<string, PagamentoComissao>>;
 };
 
 // Situação do contrato em relação à comissão:
@@ -80,6 +88,16 @@ export type SituacaoContrato = "ativo" | "cancelado" | "reaberto" | "excluido";
 // gestor grava estas linhas (a partir do próprio app) e cada vendedor lê só as
 // dele: comissoesVendedor/{clienteId}_{chave}, com vendedorId = quem recebe.
 // Os dados completos (outros beneficiários, regras) continuam só do gestor.
+export type ParcelaProjecao = {
+  numero: number;
+  mes: number;
+  base: number;
+  percentual: number;
+  valor: number;
+  paga: boolean;
+  pagaEm: number | null;
+};
+
 export type ProjecaoLinha = {
   vendedorId: string;
   clienteId: string;
@@ -87,13 +105,17 @@ export type ProjecaoLinha = {
   razaoSocial: string;
   vendedorNome: string;
   papel: PapelComissao;
+  totalParcelas: number;
+  dataFechamento: number | null;
+  situacao: SituacaoContrato;
+  parcelas: ParcelaProjecao[];
+  // Resumo do mês em aberto, no formato anterior à comissão mensal: evita que
+  // um app antigo ainda em cache quebre ao ler a linha.
   base: number;
   percentual: number;
   valor: number;
   paga: boolean;
   pagaEm: number | null;
-  dataFechamento: number | null;
-  situacao: SituacaoContrato;
 };
 
 export type ProjecaoComId = ProjecaoLinha & { id: string; atualizadoEm?: number };
@@ -130,24 +152,23 @@ export function ouvirMinhasComissoes(
   });
 }
 
-const CAMPOS_PROJECAO: (keyof ProjecaoLinha)[] = [
-  "vendedorId",
-  "clienteId",
-  "chave",
-  "razaoSocial",
-  "vendedorNome",
-  "papel",
-  "base",
-  "percentual",
-  "valor",
-  "paga",
-  "pagaEm",
-  "dataFechamento",
-  "situacao",
-];
+// Texto com as chaves em ordem, para comparar o que está gravado (o Firestore
+// devolve os campos em outra ordem) com o que foi calculado.
+function estavel(valor: unknown): string {
+  if (Array.isArray(valor)) return `[${valor.map(estavel).join(",")}]`;
+  if (valor && typeof valor === "object") {
+    const objeto = valor as Record<string, unknown>;
+    return `{${Object.keys(objeto)
+      .sort()
+      .map((k) => `${k}:${estavel(objeto[k])}`)
+      .join(",")}}`;
+  }
+  return JSON.stringify(valor) ?? "null";
+}
 
-function mudou(desejada: ProjecaoLinha, atual: ProjecaoLinha) {
-  return CAMPOS_PROJECAO.some((campo) => desejada[campo] !== atual[campo]);
+function mudou(desejada: ProjecaoLinha, atual: ProjecaoComId) {
+  const { id: _id, atualizadoEm: _atualizadoEm, ...gravada } = atual;
+  return estavel(desejada) !== estavel(gravada);
 }
 
 // Põe as linhas gravadas em dia com o que o gestor calculou: cria/atualiza o
@@ -217,18 +238,22 @@ export async function definirPercentualDaComissao(
   );
 }
 
-export async function marcarComissaoPaga(
+export async function marcarParcelaPaga(
   clienteId: string,
   chave: string,
   pagamento: PagamentoComissao
 ) {
-  await setDoc(doc(db, "comissoes", clienteId), { pagamentos: { [chave]: pagamento } }, { merge: true });
-}
-
-export async function desfazerPagamentoComissao(clienteId: string, chave: string) {
   await setDoc(
     doc(db, "comissoes", clienteId),
-    { pagamentos: { [chave]: deleteField() } },
+    { pagamentos: { [chave]: { [pagamento.parcela]: pagamento } } },
+    { merge: true }
+  );
+}
+
+export async function desfazerParcelaPaga(clienteId: string, chave: string, parcela: number) {
+  await setDoc(
+    doc(db, "comissoes", clienteId),
+    { pagamentos: { [chave]: { [parcela]: deleteField() } } },
     { merge: true }
   );
 }

@@ -92,8 +92,22 @@ export type Cliente = {
   descontoAprovadoEm?: number;
   descontoAprovadoPor?: string;
   descontoAprovadoPorId?: string;
+  // Contrato sem vendedor: não gera comissão de vendedor. Só o gestor grava
+  // (firestore.rules).
+  semVendedor?: boolean;
+  // Produtos já liberados (voltaram ao estoque). Ficam guardados porque os
+  // meses anteriores à liberação continuam contando para a comissão.
+  produtosLiberados?: ProdutoLiberado[];
   criadoEm: number;
 };
+
+export type ProdutoLiberado = ProdutoInteresse & { liberadoEm: number };
+
+// O Firestore recusa campos `undefined`; use antes de regravar um produto que
+// passou por normalizarProdutoInteresse().
+export function semCamposVazios<T extends object>(objeto: T): T {
+  return Object.fromEntries(Object.entries(objeto).filter(([, valor]) => valor !== undefined)) as T;
+}
 
 export function normalizarProdutoInteresse(item: ProdutoInteresseAntigo | string): ProdutoInteresse {
   if (typeof item === "string") {

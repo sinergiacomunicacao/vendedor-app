@@ -19,6 +19,7 @@ import {
   ProdutoInteresse,
   descontoNovoOuAlterado,
   produtoComEstabelecimento,
+  semCamposVazios,
 } from "../types";
 
 const LIMITE_CLIENTES = 200;
@@ -50,6 +51,8 @@ export type DadosCliente = {
   email: string;
   produtosSelecionados: ProdutoInteresse[];
   observacoes?: string;
+  // Só o gestor envia; omitido, o campo não é tocado.
+  semVendedor?: boolean;
 };
 
 export async function criarCliente(dados: DadosCliente) {
@@ -84,6 +87,7 @@ export async function criarCliente(dados: DadosCliente) {
       produtosInteresse: dados.produtosSelecionados,
       estagio: "contato",
       observacoes: dados.observacoes?.trim() ?? "",
+      ...(dados.semVendedor ? { semVendedor: true } : {}),
       criadoEm,
     });
     // Espelho minimalista (razão social, CNPJ, vendedor) para a lista
@@ -163,6 +167,7 @@ export async function atualizarCliente(
       email: dados.email,
       produtosInteresse: dados.produtosSelecionados,
       observacoes: dados.observacoes?.trim() ?? "",
+      ...(dados.semVendedor !== undefined ? { semVendedor: dados.semVendedor } : {}),
       ...(invalidarAprovacao
         ? {
             descontoAprovadoEm: deleteField(),
@@ -196,15 +201,22 @@ export async function atualizarDataFechamentoCliente(id: string, dataFechamento:
 // Remove um único produto da lista de interesse do cliente e devolve a
 // quantidade reservada ao estoque — usado quando o contrato daquele produto
 // específico vence (ou é encerrado) mas o cliente em si continua ativo,
-// diferente de cancelarCliente() que encerra o cadastro inteiro.
+// diferente de cancelarCliente() que encerra o cadastro inteiro. O produto vai
+// para `produtosLiberados`, para as comissões dos meses já corridos não sumirem.
 export async function liberarProdutoCliente(
-  cliente: Cliente,
+  clienteId: string,
   produtoId: string,
   estabelecimentoId: string
 ) {
   await runTransaction(db, async (tx) => {
+    const clienteRef = doc(db, "clientes", clienteId);
+    const clienteSnap = await tx.get(clienteRef);
+    if (!clienteSnap.exists()) return;
+    const cliente = { id: clienteSnap.id, ...(clienteSnap.data() as Omit<Cliente, "id">) };
+
     const produtos = cliente.produtosInteresse.map((item) => produtoComEstabelecimento(item, cliente));
-    const alvo = produtos.find((p) => p.id === produtoId && p.estabelecimentoId === estabelecimentoId);
+    const ehAlvo = (p: ProdutoInteresse) => p.id === produtoId && p.estabelecimentoId === estabelecimentoId;
+    const alvo = produtos.find(ehAlvo);
     if (!alvo) return;
 
     if (alvo.estabelecimentoId) {
@@ -216,8 +228,13 @@ export async function liberarProdutoCliente(
       }
     }
 
-    const restantes = produtos.filter((p) => !(p.id === produtoId && p.estabelecimentoId === estabelecimentoId));
-    tx.update(doc(db, "clientes", cliente.id), { produtosInteresse: restantes });
+    tx.update(clienteRef, {
+      produtosInteresse: produtos.filter((p) => !ehAlvo(p)).map(semCamposVazios),
+      produtosLiberados: [
+        ...(cliente.produtosLiberados ?? []),
+        { ...semCamposVazios(alvo), liberadoEm: Date.now() },
+      ],
+    });
   });
 }
 

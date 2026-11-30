@@ -44,7 +44,7 @@ function chave(estabelecimentoId: string, produtoId: string) {
 }
 
 export default function NovoClienteScreen({ navigation, route }: Props) {
-  const { user } = useAuth();
+  const { user, gestor } = useAuth();
   const clienteId = route.params?.clienteId;
   const modoEdicao = Boolean(clienteId);
 
@@ -65,6 +65,8 @@ export default function NovoClienteScreen({ navigation, route }: Props) {
   // desconto: o desconto escolhido só preenche o campo como sugestão.
   const [mesesContrato, setMesesContrato] = useState<Record<string, string>>({});
   const [observacoes, setObservacoes] = useState("");
+  // Contrato sem vendedor: não gera comissão de vendedor (só o gestor marca).
+  const [semVendedor, setSemVendedor] = useState(false);
   const [erro, setErro] = useState("");
   const [salvando, setSalvando] = useState(false);
 
@@ -84,6 +86,7 @@ export default function NovoClienteScreen({ navigation, route }: Props) {
       setTelefone(cliente.telefone);
       setEmail(cliente.email);
       setObservacoes(cliente.observacoes ?? "");
+      setSemVendedor(cliente.semVendedor === true);
       setProdutosOriginais(
         cliente.produtosInteresse.map((item) => produtoComEstabelecimento(item, cliente))
       );
@@ -276,6 +279,7 @@ export default function NovoClienteScreen({ navigation, route }: Props) {
       email: email.trim(),
       produtosSelecionados,
       observacoes,
+      ...(gestor ? { semVendedor } : {}),
     };
 
     setSalvando(true);
@@ -518,6 +522,20 @@ export default function NovoClienteScreen({ navigation, route }: Props) {
           );
         })}
 
+        {gestor && (
+          <Pressable
+            style={styles.opcaoSemVendedor}
+            onPress={() => setSemVendedor((atual) => !atual)}
+          >
+            <View style={[styles.caixa, semVendedor && styles.caixaMarcada]}>
+              {semVendedor ? <Text style={styles.caixaVisto}>✓</Text> : null}
+            </View>
+            <Text style={styles.opcaoSemVendedorTexto}>
+              Contrato sem vendedor (não gera comissão de vendedor)
+            </Text>
+          </Pressable>
+        )}
+
         <Text style={styles.label}>Observações</Text>
         <TextInput
           style={styles.inputObservacoes}
@@ -650,6 +668,25 @@ const styles = StyleSheet.create({
     color: colors.text,
   },
   descontoBloco: { marginTop: 12 },
+  opcaoSemVendedor: { flexDirection: "row", alignItems: "center", gap: 10, paddingVertical: 12 },
+  opcaoSemVendedorTexto: {
+    flex: 1,
+    fontSize: 14,
+    fontFamily: "Prompt_500Medium",
+    color: colors.text,
+  },
+  caixa: {
+    width: 22,
+    height: 22,
+    borderRadius: 5,
+    borderWidth: 1,
+    borderColor: colors.border,
+    alignItems: "center",
+    justifyContent: "center",
+    backgroundColor: colors.surface,
+  },
+  caixaMarcada: { backgroundColor: colors.accent, borderColor: colors.accent },
+  caixaVisto: { color: colors.surface, fontSize: 14, fontFamily: "Prompt_600SemiBold" },
   prazoOpcoes: { flexDirection: "row", flexWrap: "wrap", gap: 6 },
   prazoOpcao: {
     borderWidth: 1,
