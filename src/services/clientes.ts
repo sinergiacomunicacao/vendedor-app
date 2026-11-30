@@ -53,6 +53,9 @@ export type DadosCliente = {
   observacoes?: string;
   // Só o gestor envia; omitido, o campo não é tocado.
   semVendedor?: boolean;
+  // Período de prestação do serviço. null = campo em branco (apaga na edição).
+  inicioServico?: number | null;
+  fimServico?: number | null;
 };
 
 export async function criarCliente(dados: DadosCliente) {
@@ -88,6 +91,8 @@ export async function criarCliente(dados: DadosCliente) {
       estagio: "contato",
       observacoes: dados.observacoes?.trim() ?? "",
       ...(dados.semVendedor ? { semVendedor: true } : {}),
+      ...(dados.inicioServico ? { inicioServico: dados.inicioServico } : {}),
+      ...(dados.fimServico ? { fimServico: dados.fimServico } : {}),
       criadoEm,
     });
     // Espelho minimalista (razão social, CNPJ, vendedor) para a lista
@@ -168,6 +173,10 @@ export async function atualizarCliente(
       produtosInteresse: dados.produtosSelecionados,
       observacoes: dados.observacoes?.trim() ?? "",
       ...(dados.semVendedor !== undefined ? { semVendedor: dados.semVendedor } : {}),
+      ...(dados.inicioServico !== undefined
+        ? { inicioServico: dados.inicioServico ?? deleteField() }
+        : {}),
+      ...(dados.fimServico !== undefined ? { fimServico: dados.fimServico ?? deleteField() } : {}),
       ...(invalidarAprovacao
         ? {
             descontoAprovadoEm: deleteField(),

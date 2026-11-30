@@ -23,6 +23,8 @@ import {
 } from "../services/comissoes";
 import { colors } from "../theme/colors";
 import {
+  chaveDoMes,
+  comissaoPorMes,
   ContratoComissao,
   estadoDaParcela,
   EstadoParcela,
@@ -37,7 +39,9 @@ import {
   rotuloMes,
   SituacaoContrato,
   totaisDasParcelas,
+  vencimentoDaParcela,
 } from "../utils/comissoes";
+import { periodoDeServico } from "../types";
 import { showAlert } from "../utils/alert";
 import { formatarMoeda, formatarPercentual } from "../utils/format";
 import { exportarPlanilhaSinergia } from "../utils/planilha";
@@ -206,18 +210,20 @@ export default function ComissoesScreen() {
     const futura = estadoDe(parcela) === "prevista";
     showAlert(
       "Marcar mês como pago",
-      `Comissão de ${rotuloMes(parcela.mes)} (mês ${parcela.numero} de ${contrato.totalMeses}): ${formatarMoeda(
+      `Comissão de ${rotuloMes(parcela.mes)} (parcela ${parcela.numero} de ${contrato.totalMeses}): ${formatarMoeda(
         parcela.valor
-      )} (${formatarPercentual(parcela.percentual)} de ${formatarMoeda(parcela.base)}) para ${
-        linha.beneficiarioNome
-      }, do contrato "${contrato.razaoSocial}"?${futura ? "\n\nAtenção: esse mês ainda não chegou." : ""}`,
+      )} (${formatarPercentual(parcela.percentual)} de ${formatarMoeda(parcela.base)}${
+        parcela.proporcional ? `, proporcional a ${parcela.proporcional}` : ""
+      }) para ${linha.beneficiarioNome}, do contrato "${contrato.razaoSocial}"?${
+        futura ? `\n\nAtenção: o cliente só paga esse mês em ${data(vencimentoDaParcela(parcela.mes))}.` : ""
+      }`,
       [
         { text: "Cancelar", style: "cancel" },
         {
           text: "Marcar como pago",
           onPress: async () => {
             try {
-              await marcarParcelaPaga(linha.clienteId, linha.chave, {
+              await marcarParcelaPaga(linha.clienteId, linha.chave, chaveDoMes(parcela.mes), {
                 em: Date.now(),
                 porId: user?.uid ?? "",
                 por: user?.displayName ?? "",
@@ -256,7 +262,8 @@ export default function ComissoesScreen() {
           style: "destructive",
           onPress: async () => {
             try {
-              await desfazerParcelaPaga(linha.clienteId, linha.chave, parcela.numero);
+              if (!parcela.registroId) return;
+              await desfazerParcelaPaga(linha.clienteId, linha.chave, parcela.registroId);
             } catch {
               showAlert("Erro", "Não foi possível desfazer. Tente novamente.");
             }
@@ -347,11 +354,16 @@ export default function ComissoesScreen() {
   function renderParcela(contrato: ContratoComissao, linha: LinhaComissao, parcela: Parcela) {
     const estado = estadoDe(parcela);
     return (
-      <View key={parcela.numero} style={styles.parcela}>
+      <View key={parcela.registroId ?? `mes${parcela.mes}`} style={styles.parcela}>
         <View style={styles.parcelaInfo}>
           <Text style={styles.parcelaTitulo}>
             {rotuloMes(parcela.mes)}  ·  {parcela.numero}/{contrato.totalMeses}  ·  {formatarMoeda(parcela.valor)}
           </Text>
+          {parcela.proporcional ? (
+            <Text style={styles.parcelaEstado}>
+              Proporcional: {parcela.proporcional} ({formatarMoeda(parcela.base)})
+            </Text>
+          ) : null}
           <Text
             style={[
               styles.parcelaEstado,
@@ -362,8 +374,8 @@ export default function ComissoesScreen() {
             {parcela.pagamento
               ? `Paga em ${data(parcela.pagamento.em)}${parcela.pagamento.por ? ` por ${parcela.pagamento.por}` : ""}`
               : estado === "apagar"
-                ? "A pagar"
-                : "Prevista"}
+                ? `A pagar desde ${data(vencimentoDaParcela(parcela.mes))}`
+                : `Prevista para ${data(vencimentoDaParcela(parcela.mes))}`}
           </Text>
           {parcela.naoSeAplicaMais ? (
             <Text style={styles.aviso}>Não se aplica mais: a regra ou o contrato mudou depois do pagamento.</Text>
@@ -392,7 +404,7 @@ export default function ComissoesScreen() {
     const doLinha = totaisDasParcelas(linha.parcelas);
     const pagas = linha.parcelas.filter((p) => p.pagamento).length;
     const proxima = linha.parcelas.find((p) => estadoDe(p) === "apagar");
-    const referencia = linha.parcelas.find((p) => !p.pagamento) ?? linha.parcelas[linha.parcelas.length - 1];
+    const porMes = comissaoPorMes(linha.parcelas.map((p) => ({ ...p, paga: Boolean(p.pagamento) })));
     const temEmAberto = linha.parcelas.some((p) => !p.pagamento);
     const visiveis = status === "todas" ? linha.parcelas : linha.parcelas.filter((p) => estadoDe(p) === status);
     return (
@@ -406,10 +418,10 @@ export default function ComissoesScreen() {
           </View>
         </View>
         <Text style={styles.detalhe}>
-          {ROTULO_PAPEL[linha.papel]}  ·  {formatarPercentual(referencia.percentual)}
+          {ROTULO_PAPEL[linha.papel]}  ·  {formatarPercentual(porMes?.percentual ?? linha.percentual)}
           {linha.percentualProprio ? "  (ajustado)" : ""}
         </Text>
-        <Text style={styles.comissao}>{formatarMoeda(referencia.valor)} por mês</Text>
+        <Text style={styles.comissao}>{formatarMoeda(porMes?.valor ?? 0)} por mês</Text>
         <Text style={styles.detalhe}>
           A pagar {formatarMoeda(doLinha.aPagar)}  ·  Previsto {formatarMoeda(doLinha.previsto)}  ·  Pago{" "}
           {formatarMoeda(doLinha.pago)}
@@ -476,14 +488,17 @@ export default function ComissoesScreen() {
             : `Vendedor: ${contrato.vendedorNome}`}
           {contrato.dataFechamento ? `  ·  Fechado em ${data(contrato.dataFechamento)}` : ""}
         </Text>
+        {periodoDeServico(contrato) ? (
+          <Text style={styles.detalhe}>Serviço: {periodoDeServico(contrato)}</Text>
+        ) : null}
         {contrato.situacao !== "excluido" ? (
           <Text style={styles.detalhe}>
-            {formatarMoeda(contrato.valorMensal)} por mês  ·  contrato de {contrato.totalMeses}{" "}
-            {contrato.totalMeses === 1 ? "mês" : "meses"}
+            {formatarMoeda(contrato.valorMensal)} por mês  ·  {contrato.totalMeses}{" "}
+            {contrato.totalMeses === 1 ? "parcela" : "parcelas"}
           </Text>
         ) : null}
         {aviso ? <Text style={styles.aviso}>{aviso}</Text> : null}
-        {ativo && !contrato.dataFechamento ? (
+        {ativo && !contrato.dataFechamento && !contrato.inicioServico ? (
           <Text style={styles.aviso}>Sem data de fechamento: os meses contam a partir do cadastro.</Text>
         ) : null}
         {ativo && contrato.semPrazo ? (
@@ -551,6 +566,8 @@ export default function ComissoesScreen() {
           {item.aberto === 0
             ? "Tudo pago"
             : `${estado === "apagar" ? "A pagar" : "Previsto"} ${formatarMoeda(item.aberto)}${
+                estado === "apagar" ? " desde " : " para "
+              }${data(vencimentoDaParcela(item.mes))}${
                 item.pago > 0 ? `  ·  pago ${formatarMoeda(item.pago)}` : ""
               }`}
         </Text>
@@ -761,8 +778,9 @@ export default function ComissoesScreen() {
           ListHeaderComponent={
             <View>
               <Text style={styles.ajuda}>
-                "A pagar" são os meses que já chegaram e não foram pagos; "Previsto", os meses futuros até o
-                fim dos contratos. Toque para ver os contratos.
+                O cliente paga cada mês no dia 5 do mês seguinte. "A pagar" são os meses que já passaram desse
+                dia e não foram pagos; "Previsto", os que ainda vão chegar nele, até o fim dos contratos. Toque
+                para ver os contratos.
               </Text>
               {botaoExportar}
             </View>

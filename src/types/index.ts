@@ -85,6 +85,12 @@ export type Cliente = {
   motivoCancelamento?: string;
   canceladoEm?: number;
   dataFechamento?: number;
+  // Período de prestação do serviço (meia-noite do dia; o fim é o último dia).
+  // Com o início preenchido, a cobrança passa a ser por mês do calendário
+  // (proporcional no primeiro e no último), e ele vale no lugar da data de
+  // fechamento; o fim vale no lugar dos meses de cada produto.
+  inicioServico?: number;
+  fimServico?: number;
   // Aprovação de desconto pelo gestor. Ausente = nenhum desconto aprovado
   // (pendente, se o cliente tiver algum produto com desconto). Só o gestor
   // consegue gravar esses campos (firestore.rules); o vendedor só consegue
@@ -199,14 +205,36 @@ export function produtosPorEstabelecimento(
   return Array.from(grupos, ([estabelecimentoId, g]) => ({ estabelecimentoId, ...g }));
 }
 
-// Quantos dias faltam pro vencimento de um prazo específico (em meses),
-// contado a partir da data de fechamento do contrato. Retorna null quando
-// não dá pra calcular (sem data de fechamento, ou sem prazo definido).
-function diasParaVencimentoDoPrazo(dataFechamento: number | undefined, prazoMeses: number): number | null {
-  if (!dataFechamento || prazoMeses <= 0) return null;
+// Soma meses mantendo o dia (31/01 + 1 mês = 28/02, não 03/03).
+export function somarMeses(ms: number, quantidade: number) {
+  const d = new Date(ms);
+  const alvo = new Date(d.getFullYear(), d.getMonth() + quantidade, 1);
+  const ultimoDia = new Date(alvo.getFullYear(), alvo.getMonth() + 1, 0).getDate();
+  alvo.setDate(Math.min(d.getDate(), ultimoDia));
+  return alvo.getTime();
+}
 
-  const vencimento = new Date(dataFechamento);
-  vencimento.setMonth(vencimento.getMonth() + prazoMeses);
+// Último dia de um serviço de N meses (01/12 + 3 meses termina em 28/02).
+export function ultimoDiaDoPrazo(inicio: number, meses: number) {
+  const d = new Date(somarMeses(inicio, meses));
+  d.setDate(d.getDate() - 1);
+  return d.getTime();
+}
+
+// Quantos dias faltam pro vencimento: o fim do serviço informado na ficha; sem
+// ele, o início do serviço mais o prazo em meses; sem datas de serviço, a data
+// de fechamento mais o prazo. Retorna null quando não dá pra calcular.
+function diasParaVencimentoDoPrazo(cliente: Cliente, prazoMeses: number): number | null {
+  const { inicioServico, fimServico, dataFechamento } = cliente;
+  let vencimento: Date;
+  if (inicioServico) {
+    if (cliente.estagio !== "fechado" || cliente.cancelado) return null;
+    if (!fimServico && prazoMeses <= 0) return null;
+    vencimento = new Date(fimServico ?? ultimoDiaDoPrazo(inicioServico, prazoMeses));
+  } else {
+    if (!dataFechamento || prazoMeses <= 0) return null;
+    vencimento = new Date(somarMeses(dataFechamento, prazoMeses));
+  }
 
   const hoje = new Date();
   hoje.setHours(0, 0, 0, 0);
@@ -215,21 +243,31 @@ function diasParaVencimentoDoPrazo(dataFechamento: number | undefined, prazoMese
   return Math.round((vencimento.getTime() - hoje.getTime()) / (1000 * 60 * 60 * 24));
 }
 
-// Quantos dias faltam pro fim do contrato (data de fechamento + o maior
-// prazo entre os produtos do cliente) — usado no alerta resumido do card
-// do cliente. Retorna null quando não dá pra calcular.
+// Quantos dias faltam pro fim do contrato (considera o maior prazo entre os
+// produtos do cliente) — usado no alerta resumido do card do cliente. Retorna
+// null quando não dá pra calcular ou quando não há mais produto na ficha.
 export function diasParaVencimento(cliente: Cliente): number | null {
+  if (cliente.produtosInteresse.length === 0) return null;
   const maiorPrazoMeses = cliente.produtosInteresse
     .map(normalizarProdutoInteresse)
     .reduce((maior, p) => (p.prazoMeses && p.prazoMeses > maior ? p.prazoMeses : maior), 0);
-  return diasParaVencimentoDoPrazo(cliente.dataFechamento, maiorPrazoMeses);
+  return diasParaVencimentoDoPrazo(cliente, maiorPrazoMeses);
 }
 
-// Igual à anterior, mas para um único produto do cliente — cada produto tem
-// seu próprio prazo, então o vencimento pode ser diferente entre eles mesmo
-// compartilhando a mesma data de fechamento.
+// Igual à anterior, mas para um único produto do cliente — sem data final na
+// ficha, cada produto vence pelo próprio prazo.
 export function diasParaVencimentoProduto(cliente: Cliente, produto: ProdutoInteresse): number | null {
-  return diasParaVencimentoDoPrazo(cliente.dataFechamento, produto.prazoMeses ?? 0);
+  return diasParaVencimentoDoPrazo(cliente, produto.prazoMeses ?? 0);
+}
+
+// "01/12/2026 a 28/02/2027", "a partir de ..." ou "até ...". Vazio sem datas.
+export function periodoDeServico(cliente: Pick<Cliente, "inicioServico" | "fimServico">): string {
+  const data = (ms: number) => new Date(ms).toLocaleDateString("pt-BR");
+  const { inicioServico, fimServico } = cliente;
+  if (inicioServico && fimServico) return `${data(inicioServico)} a ${data(fimServico)}`;
+  if (inicioServico) return `a partir de ${data(inicioServico)}`;
+  if (fimServico) return `até ${data(fimServico)}`;
+  return "";
 }
 
 export type StatusDesconto = "nenhum" | "pendente" | "aprovado";

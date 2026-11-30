@@ -1,6 +1,7 @@
 import { useEffect, useMemo, useRef, useState } from "react";
 import { ouvirTodosClientes } from "../services/clientes";
 import {
+  MemoriaDeGravacoes,
   ouvirComissoes,
   ouvirProjecoes,
   ouvirRegras,
@@ -118,6 +119,7 @@ export function useSincronizarComissoes(ativo: boolean) {
   const [projecoes, setProjecoes] = useState<Record<string, ProjecaoComId> | null>(null);
   const [rodada, setRodada] = useState(0);
   const ocupado = useRef(false);
+  const memoria = useRef<MemoriaDeGravacoes>(new Map());
 
   useEffect(() => {
     if (!ativo) return;
@@ -134,7 +136,7 @@ export function useSincronizarComissoes(ativo: boolean) {
     // não apagar nada do que apagar por engano.
     if (!ativo || !desejadas || !projecoes || dados.clientes.length === 0 || ocupado.current) return;
     ocupado.current = true;
-    sincronizarProjecoes(desejadas, projecoes)
+    sincronizarProjecoes(desejadas, projecoes, memoria.current)
       .then((operacoes) => {
         // Se escreveu algo, confere de novo quando as gravações chegarem.
         if (operacoes > 0) setRodada((n) => n + 1);

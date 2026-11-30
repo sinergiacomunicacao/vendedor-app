@@ -16,6 +16,7 @@ import {
   estabelecimentosDoCliente,
   labelPrazo,
   normalizarProdutoInteresse,
+  periodoDeServico,
   statusDesconto,
   valorTotalCliente,
 } from "../types";
@@ -173,6 +174,9 @@ export default function ClientesScreen({ navigation }: Props) {
           ) : null}
           <Text style={styles.detalhe}>Telefone: {item.telefone}</Text>
           <Text style={styles.detalhe}>Email: {item.email}</Text>
+          {periodoDeServico(item) ? (
+            <Text style={styles.detalhe}>Serviço: {periodoDeServico(item)}</Text>
+          ) : null}
           <Text style={styles.detalheValor}>{formatarMoeda(valorTotalCliente(item.produtosInteresse))}</Text>
           <View style={styles.tagsLinha}>
             {estabelecimentosDoCliente(item).map((est) => (

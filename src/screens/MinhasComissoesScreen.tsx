@@ -3,7 +3,14 @@ import { ActivityIndicator, FlatList, Pressable, StyleSheet, Text, View } from "
 import { useAuth } from "../contexts/AuthContext";
 import { ouvirMinhasComissoes, PapelComissao, ProjecaoComId } from "../services/comissoes";
 import { colors } from "../theme/colors";
-import { estadoDaParcela, EstadoParcela, rotuloMes, somarPorEstado } from "../utils/comissoes";
+import {
+  comissaoPorMes,
+  estadoDaParcela,
+  EstadoParcela,
+  rotuloMes,
+  somarPorEstado,
+  vencimentoDaParcela,
+} from "../utils/comissoes";
 import { formatarMoeda, formatarPercentual } from "../utils/format";
 
 type FiltroStatus = "todas" | EstadoParcela;
@@ -69,7 +76,7 @@ export default function MinhasComissoesScreen() {
     const aviso = AVISO_SITUACAO[item.situacao];
     const doContrato = somarPorEstado(item.parcelas);
     const pagas = item.parcelas.filter((p) => p.paga).length;
-    const referencia = item.parcelas.find((p) => !p.paga) ?? item.parcelas[item.parcelas.length - 1];
+    const porMes = comissaoPorMes(item.parcelas);
     const aberta = abertas.includes(item.id);
     const meses =
       status === "todas"
@@ -91,16 +98,17 @@ export default function MinhasComissoesScreen() {
             {item.vendedorNome ? `Vendedor: ${item.vendedorNome}` : "Contrato sem vendedor"}
           </Text>
         ) : null}
+        {item.periodoServico ? <Text style={styles.detalhe}>Serviço: {item.periodoServico}</Text> : null}
         <Text style={styles.detalhe}>
-          {item.dataFechamento ? `Fechado em ${data(item.dataFechamento)}  ·  ` : ""}contrato de{" "}
-          {item.totalParcelas} {item.totalParcelas === 1 ? "mês" : "meses"}
+          {item.dataFechamento ? `Fechado em ${data(item.dataFechamento)}  ·  ` : ""}
+          {item.totalParcelas} {item.totalParcelas === 1 ? "parcela" : "parcelas"}
         </Text>
-        {referencia ? (
+        {porMes ? (
           <>
             <Text style={styles.detalhe}>
-              {formatarPercentual(referencia.percentual)} de {formatarMoeda(referencia.base)}
+              {formatarPercentual(porMes.percentual)} de {formatarMoeda(porMes.base)}
             </Text>
-            <Text style={styles.comissao}>{formatarMoeda(referencia.valor)} por mês</Text>
+            <Text style={styles.comissao}>{formatarMoeda(porMes.valor)} por mês</Text>
           </>
         ) : null}
         <Text style={styles.detalhe}>
@@ -113,14 +121,21 @@ export default function MinhasComissoesScreen() {
         </Pressable>
         {aberta
           ? meses.map((p) => (
-              <View key={p.numero} style={styles.parcela}>
+              <View key={`${p.mes}-${p.numero}`} style={styles.parcela}>
                 <Text style={styles.parcelaTitulo}>
                   {rotuloMes(p.mes)}  ·  {p.numero}/{item.totalParcelas}  ·  {formatarMoeda(p.valor)}
                 </Text>
+                {p.proporcional ? (
+                  <Text style={styles.parcelaEstado}>
+                    Proporcional: {p.proporcional} ({formatarMoeda(p.base)})
+                  </Text>
+                ) : null}
                 <Text style={styles.parcelaEstado}>
                   {p.paga && p.pagaEm
                     ? `Recebida em ${data(p.pagaEm)}`
-                    : ROTULO_ESTADO[estadoDaParcela(p.paga, p.mes)]}
+                    : `${ROTULO_ESTADO[estadoDaParcela(p.paga, p.mes)]} ${
+                        estadoDaParcela(p.paga, p.mes) === "apagar" ? "desde" : "para"
+                      } ${data(vencimentoDaParcela(p.mes))}`}
                 </Text>
               </View>
             ))

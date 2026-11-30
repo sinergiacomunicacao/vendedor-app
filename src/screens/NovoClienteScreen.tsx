@@ -34,7 +34,9 @@ import {
   isValidCnpj,
   isValidEmail,
   maskCnpj,
+  maskData,
   maskTelefone,
+  parseData,
 } from "../utils/format";
 
 type Props = NativeStackScreenProps<AppStackParamList, "NovoCliente">;
@@ -54,6 +56,8 @@ export default function NovoClienteScreen({ navigation, route }: Props) {
   const [responsavel, setResponsavel] = useState("");
   const [telefone, setTelefone] = useState("");
   const [email, setEmail] = useState("");
+  const [inicioServico, setInicioServico] = useState("");
+  const [fimServico, setFimServico] = useState("");
   const [estabelecimentos, setEstabelecimentos] = useState<Estabelecimento[]>([]);
   const [estabelecimentoIds, setEstabelecimentoIds] = useState<string[]>([]);
   const [produtosPorEstab, setProdutosPorEstab] = useState<Record<string, Produto[]>>({});
@@ -87,6 +91,10 @@ export default function NovoClienteScreen({ navigation, route }: Props) {
       setEmail(cliente.email);
       setObservacoes(cliente.observacoes ?? "");
       setSemVendedor(cliente.semVendedor === true);
+      setInicioServico(
+        cliente.inicioServico ? new Date(cliente.inicioServico).toLocaleDateString("pt-BR") : ""
+      );
+      setFimServico(cliente.fimServico ? new Date(cliente.fimServico).toLocaleDateString("pt-BR") : "");
       setProdutosOriginais(
         cliente.produtosInteresse.map((item) => produtoComEstabelecimento(item, cliente))
       );
@@ -231,6 +239,26 @@ export default function NovoClienteScreen({ navigation, route }: Props) {
       setErro("Informe um email válido.");
       return;
     }
+    // As duas datas são opcionais; preenchidas, precisam ser válidas e em ordem.
+    const inicio = inicioServico ? parseData(inicioServico) : null;
+    const fim = fimServico ? parseData(fimServico) : null;
+    const anoInvalido = (ms: number) => new Date(ms).getFullYear() < 2000 || new Date(ms).getFullYear() > 2100;
+    if (inicioServico && (inicio === null || anoInvalido(inicio))) {
+      setErro("Informe o início da prestação de serviço como dd/mm/aaaa.");
+      return;
+    }
+    if (fimServico && (fim === null || anoInvalido(fim))) {
+      setErro("Informe o fim da prestação de serviço como dd/mm/aaaa.");
+      return;
+    }
+    if (fim !== null && inicio === null) {
+      setErro("Para informar o fim da prestação de serviço, informe também o início.");
+      return;
+    }
+    if (inicio !== null && fim !== null && fim < inicio) {
+      setErro("O fim da prestação de serviço não pode ser antes do início.");
+      return;
+    }
     if (estabelecimentoIds.length === 0) {
       setErro("Selecione ao menos um estabelecimento.");
       return;
@@ -279,6 +307,8 @@ export default function NovoClienteScreen({ navigation, route }: Props) {
       email: email.trim(),
       produtosSelecionados,
       observacoes,
+      inicioServico: inicio,
+      fimServico: fim,
       ...(gestor ? { semVendedor } : {}),
     };
 
@@ -363,6 +393,29 @@ export default function NovoClienteScreen({ navigation, route }: Props) {
           value={email}
           onChangeText={setEmail}
         />
+
+        <Text style={styles.label}>Início da prestação de serviço</Text>
+        <TextInput
+          style={styles.input}
+          placeholder="Início: dd/mm/aaaa"
+          keyboardType="number-pad"
+          value={inicioServico}
+          onChangeText={(v) => setInicioServico(maskData(v))}
+        />
+
+        <Text style={styles.label}>Fim da prestação de serviço</Text>
+        <TextInput
+          style={styles.input}
+          placeholder="Fim: dd/mm/aaaa"
+          keyboardType="number-pad"
+          value={fimServico}
+          onChangeText={(v) => setFimServico(maskData(v))}
+        />
+        <Text style={[styles.ajuda, { marginTop: 6 }]}>
+          Opcionais. Com o início preenchido, cada mês é pago no dia 5 do mês seguinte (o primeiro e o
+          último, proporcionais aos dias), e as datas valem para a comissão e o aviso de vencimento. Sem o
+          fim, vale o tempo de contrato dos produtos.
+        </Text>
 
         <Text style={styles.label}>
           Estabelecimento{estabelecimentoIds.length > 0 ? ` (${estabelecimentoIds.length})` : ""}

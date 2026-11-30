@@ -30,12 +30,14 @@ import {
   ProdutoInteresse,
   diasParaVencimentoProduto,
   estabelecimentosDoCliente,
+  periodoDeServico,
   produtosPorEstabelecimento,
   resumoDescontoProduto,
   statusDesconto,
   valorTotalCliente,
 } from "../types";
 import { showAlert } from "../utils/alert";
+import { cobrancasDoCliente, rotuloMes } from "../utils/comissoes";
 import { formatarMoeda, maskData, parseData } from "../utils/format";
 
 const CORES_ESTAGIO: Record<Estagio, string> = {
@@ -57,6 +59,7 @@ export default function ClienteDetalheScreen({ navigation, route }: Props) {
   const [mudandoEstagio, setMudandoEstagio] = useState(false);
   const [observacoes, setObservacoes] = useState("");
   const [salvandoObservacoes, setSalvandoObservacoes] = useState(false);
+  const [verPagamentos, setVerPagamentos] = useState(false);
   const [dataFechamentoTexto, setDataFechamentoTexto] = useState("");
   const [erroDataFechamento, setErroDataFechamento] = useState("");
   const [salvandoDataFechamento, setSalvandoDataFechamento] = useState(false);
@@ -210,6 +213,9 @@ export default function ClienteDetalheScreen({ navigation, route }: Props) {
   const dataFechamentoOriginal = cliente.dataFechamento
     ? new Date(cliente.dataFechamento).toLocaleDateString("pt-BR")
     : "";
+  const periodo = periodoDeServico(cliente);
+  // Sem o início do serviço não dá para saber o que o cliente paga em cada mês.
+  const cobrancas = cliente.inicioServico && !cliente.cancelado ? cobrancasDoCliente(cliente) : [];
 
   return (
     <ScrollView style={styles.container} contentContainerStyle={styles.conteudo}>
@@ -273,6 +279,31 @@ export default function ClienteDetalheScreen({ navigation, route }: Props) {
           )}
         </Pressable>
       )}
+
+      {periodo ? (
+        <View style={styles.campo}>
+          <Text style={styles.rotulo}>Prestação do serviço</Text>
+          <Text style={styles.valor}>{periodo}</Text>
+        </View>
+      ) : null}
+      {cobrancas.length > 0 ? (
+        <View style={styles.campo}>
+          <Text style={styles.rotulo}>Pagamentos do cliente (dia 5 do mês seguinte)</Text>
+          {(verPagamentos ? cobrancas : cobrancas.slice(0, 2)).map((c) => (
+            <Text key={c.mes} style={styles.pagamento}>
+              {new Date(c.vencimento).toLocaleDateString("pt-BR")}  ·  {formatarMoeda(c.base)}  ·  {rotuloMes(c.mes)}
+              {c.proporcional ? ` (${c.proporcional})` : ""}
+            </Text>
+          ))}
+          {cobrancas.length > 2 ? (
+            <Pressable onPress={() => setVerPagamentos((v) => !v)} hitSlop={6}>
+              <Text style={styles.verPagamentos}>
+                {verPagamentos ? "Mostrar menos" : `Ver os ${cobrancas.length} pagamentos`}
+              </Text>
+            </Pressable>
+          ) : null}
+        </View>
+      ) : null}
 
       <View style={styles.campo}>
         <Text style={styles.rotulo}>CNPJ</Text>
@@ -521,6 +552,8 @@ const styles = StyleSheet.create({
     marginTop: 8,
   },
   valor: { fontSize: 16, fontFamily: "Prompt_400Regular", color: colors.text },
+  pagamento: { fontSize: 14, fontFamily: "Prompt_400Regular", color: colors.text, marginBottom: 3 },
+  verPagamentos: { fontSize: 14, fontFamily: "Prompt_600SemiBold", color: colors.primary, marginTop: 4 },
   inputData: {
     borderWidth: 1,
     borderColor: colors.border,

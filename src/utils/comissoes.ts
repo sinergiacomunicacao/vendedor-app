@@ -6,23 +6,42 @@ import {
   RegrasComissao,
   SituacaoContrato,
 } from "../services/comissoes";
-import { Cliente, ProdutoInteresse, produtoComEstabelecimento } from "../types";
+import {
+  Cliente,
+  periodoDeServico,
+  ProdutoInteresse,
+  produtoComEstabelecimento,
+  somarMeses,
+  ultimoDiaDoPrazo,
+} from "../types";
 import type { AbaSinergia, ColunaPlanilha, Destaque } from "./xlsxSinergia";
 
 export type { SituacaoContrato };
+export { somarMeses };
 
 // Como a comissão funciona: o valor da ficha é MENSAL. Cada mês do contrato
-// gera uma parcela de comissão para cada beneficiário, contada a partir da data
-// de fechamento. Cada produto conta pelos meses do próprio tempo de contrato.
+// gera uma parcela de comissão para cada beneficiário. O cliente paga cada mês
+// no dia 5 do mês seguinte, e é aí que a comissão passa a ficar "a pagar".
+//
+// Com o início do serviço na ficha, as parcelas são os meses do calendário, com
+// valor proporcional aos dias no primeiro e no último; o serviço vai até a data
+// final da ficha ou, sem ela, pelos meses de cada produto. Sem o início, contam
+// meses cheios a partir da data de fechamento (ou do cadastro).
 
 export type Parcela = {
   numero: number;
   // 1º dia do mês de referência.
   mes: number;
+  // Valor do contrato cobrado no mês (já proporcional) e o de um mês cheio.
   base: number;
+  baseCheia: number;
+  // "27 de 31 dias", quando o mês não é cheio.
+  proporcional?: string;
   percentual: number;
   valor: number;
   pagamento?: PagamentoComissao;
+  // Chave em que o pagamento está gravado.
+  registroId?: string;
   // Foi paga, mas já não se aplica (a regra ou o contrato mudou depois).
   naoSeAplicaMais: boolean;
   // O valor-base mudou depois do pagamento.
@@ -55,7 +74,11 @@ export type ContratoComissao = {
   vendedorNome: string;
   semVendedor: boolean;
   dataFechamento: number | null;
+  inicioServico?: number;
+  fimServico?: number;
+  // Valor de um mês cheio no começo do contrato.
   valorMensal: number;
+  // Quantidade de parcelas (meses cobrados).
   totalMeses: number;
   // Algum produto está sem tempo de contrato (conta só 1 mês).
   semPrazo: boolean;
@@ -89,13 +112,25 @@ export function rotuloMes(ms: number) {
   return `${NOMES_DOS_MESES[d.getMonth()]}/${d.getFullYear()}`;
 }
 
-// Soma meses mantendo o dia (31/01 + 1 mês = 28/02, não 03/03).
-export function somarMeses(ms: number, quantidade: number) {
-  const d = new Date(ms);
-  const alvo = new Date(d.getFullYear(), d.getMonth() + quantidade, 1);
-  const ultimoDia = new Date(alvo.getFullYear(), alvo.getMonth() + 1, 0).getDate();
-  alvo.setDate(Math.min(d.getDate(), ultimoDia));
-  return alvo.getTime();
+// 1º dia do mês de uma data. A folga de 12h absorve diferença de fuso entre o
+// aparelho que gravou e o que está lendo.
+function inicioDoMes(ms: number) {
+  const d = new Date(ms + 12 * 60 * 60 * 1000);
+  return new Date(d.getFullYear(), d.getMonth(), 1).getTime();
+}
+
+// "2026-12": identifica o mês de referência de um pagamento.
+export function chaveDoMes(ms: number) {
+  const d = new Date(inicioDoMes(ms));
+  return `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, "0")}`;
+}
+
+export const DIA_DO_PAGAMENTO = 5;
+
+// O mês é pago no dia 5 do mês seguinte.
+export function vencimentoDaParcela(mes: number) {
+  const d = new Date(inicioDoMes(mes));
+  return new Date(d.getFullYear(), d.getMonth() + 1, DIA_DO_PAGAMENTO).getTime();
 }
 
 function mesDaParcela(inicio: number, numero: number) {
@@ -105,11 +140,10 @@ function mesDaParcela(inicio: number, numero: number) {
 
 export type EstadoParcela = "paga" | "apagar" | "prevista";
 
-// "A pagar": o mês de referência já começou. "Prevista": ainda não chegou.
+// "A pagar": já chegou o dia 5 do mês seguinte. "Prevista": ainda não.
 export function estadoDaParcela(paga: boolean, mes: number, agora = Date.now()): EstadoParcela {
   if (paga) return "paga";
-  const hoje = new Date(agora);
-  return mes <= new Date(hoje.getFullYear(), hoje.getMonth(), 1).getTime() ? "apagar" : "prevista";
+  return vencimentoDaParcela(mes) <= agora ? "apagar" : "prevista";
 }
 
 export type Totais = { aPagar: number; previsto: number; pago: number };
@@ -126,6 +160,17 @@ export function somarPorEstado(itens: { paga: boolean; mes: number; valor: numbe
 
 export function totaisDasParcelas(parcelas: Parcela[]) {
   return somarPorEstado(parcelas.map((p) => ({ paga: Boolean(p.pagamento), mes: p.mes, valor: p.valor })));
+}
+
+// Quanto uma comissão rende em um mês cheio: olha o primeiro mês em aberto.
+export function comissaoPorMes(
+  parcelas: { base: number; baseCheia?: number; percentual: number; valor: number; paga: boolean }[]
+) {
+  const referencia = parcelas.find((p) => !p.paga) ?? parcelas[parcelas.length - 1];
+  if (!referencia) return null;
+  const base = referencia.baseCheia ?? referencia.base;
+  const valor = base === referencia.base ? referencia.valor : calcularComissao(base, referencia.percentual);
+  return { base, valor, percentual: referencia.percentual };
 }
 
 // ---------- contratos ----------
@@ -167,13 +212,97 @@ function itensDoContrato(cliente: Cliente): Item[] {
   return [...ativos.map(paraItem), ...liberados];
 }
 
-// Produtos que contam no mês `numero`: dentro do prazo deles e, se liberados,
-// só nos meses que começaram antes da liberação.
-function itensDaParcela(itens: Item[], inicio: number, numero: number) {
-  return itens.filter(
-    (i) =>
-      numero <= i.meses && (i.liberadoEm === undefined || somarMeses(inicio, numero - 1) < i.liberadoEm)
-  );
+// Quantos dias de um produto são cobrados em um mês.
+type Fatia = { item: Item; dias: number };
+type MesDoContrato = { numero: number; mes: number; diasNoMes: number; fatias: Fatia[] };
+
+function ultimoDiaDoMes(mes: number) {
+  const d = new Date(mes);
+  return new Date(d.getFullYear(), d.getMonth() + 1, 0);
+}
+
+function meiaNoite(ms: number) {
+  const d = new Date(ms);
+  return new Date(d.getFullYear(), d.getMonth(), d.getDate()).getTime();
+}
+
+// Sem início do serviço: meses cheios contados a partir de `inicio`. Um produto
+// liberado conta só nos meses do contrato que começaram antes da liberação.
+function mesesCheios(itens: Item[], inicio: number): MesDoContrato[] {
+  const total = Math.max(0, ...itens.map((i) => i.meses));
+  return Array.from({ length: total }, (_, indice) => {
+    const numero = indice + 1;
+    const mes = mesDaParcela(inicio, numero);
+    const diasNoMes = ultimoDiaDoMes(mes).getDate();
+    const fatias = itens
+      .filter(
+        (i) => numero <= i.meses && (i.liberadoEm === undefined || somarMeses(inicio, numero - 1) < i.liberadoEm)
+      )
+      .map((item) => ({ item, dias: diasNoMes }));
+    return { numero, mes, diasNoMes, fatias };
+  });
+}
+
+// Com início do serviço: meses do calendário até o último dia de cada produto (a
+// data final da ficha ou o prazo dele). Um produto liberado antes do fim é
+// cobrado só até o dia da liberação.
+function mesesDoServico(itens: Item[], inicioServico: number, fimServico: number | undefined): MesDoContrato[] {
+  if (itens.length === 0) return [];
+  const comeco = meiaNoite(inicioServico);
+  const planejados = itens.map((item) => ({
+    item,
+    fim: meiaNoite(fimServico ?? ultimoDiaDoPrazo(comeco, item.meses)),
+  }));
+  const ultimo = new Date(Math.max(...planejados.map((p) => p.fim)));
+  const primeiro = new Date(comeco);
+  const total =
+    (ultimo.getFullYear() - primeiro.getFullYear()) * 12 + ultimo.getMonth() - primeiro.getMonth() + 1;
+  return Array.from({ length: Math.max(0, total) }, (_, indice) => {
+    const mes = mesDaParcela(comeco, indice + 1);
+    const fimDoMes = ultimoDiaDoMes(mes);
+    const fatias: Fatia[] = [];
+    for (const { item, fim } of planejados) {
+      const liberadoAte = item.liberadoEm === undefined ? fim : meiaNoite(item.liberadoEm);
+      const de = Math.max(comeco, mes);
+      const ate = Math.min(fim, liberadoAte, fimDoMes.getTime());
+      const dias = Math.round((ate - de) / 86400000) + 1;
+      if (dias > 0) fatias.push({ item, dias });
+    }
+    return { numero: indice + 1, mes, diasNoMes: fimDoMes.getDate(), fatias };
+  });
+}
+
+function mesesDoContrato(cliente: Cliente, itens: Item[]) {
+  return cliente.inicioServico
+    ? mesesDoServico(itens, cliente.inicioServico, cliente.fimServico)
+    : mesesCheios(itens, cliente.dataFechamento ?? cliente.criadoEm);
+}
+
+// O que se cobra por um conjunto de produtos em um mês.
+function valoresDoMes(fatias: Fatia[], diasNoMes: number) {
+  const base = arredondar(fatias.reduce((t, f) => t + (f.item.valorMensal * f.dias) / diasNoMes, 0));
+  const baseCheia = arredondar(fatias.reduce((t, f) => t + f.item.valorMensal, 0));
+  const proporcional = fatias.every((f) => f.dias >= diasNoMes)
+    ? undefined
+    : fatias.every((f) => f.dias === fatias[0].dias)
+      ? `${fatias[0].dias} de ${diasNoMes} dias`
+      : "dias diferentes entre os produtos";
+  return { base, baseCheia, ...(proporcional ? { proporcional } : {}) };
+}
+
+export type Cobranca = {
+  mes: number;
+  vencimento: number;
+  base: number;
+  baseCheia: number;
+  proporcional?: string;
+};
+
+// O que o cliente paga, mês a mês (todos os produtos da ficha).
+export function cobrancasDoCliente(cliente: Cliente): Cobranca[] {
+  return mesesDoContrato(cliente, itensDoContrato(cliente))
+    .map((m) => ({ mes: m.mes, vencimento: vencimentoDaParcela(m.mes), ...valoresDoMes(m.fatias, m.diasNoMes) }))
+    .filter((c) => c.base > 0);
 }
 
 type Candidata = {
@@ -247,14 +376,19 @@ function candidatasDoContrato(
   return candidatas;
 }
 
-function parcelaPaga(pagamento: PagamentoComissao, naoSeAplicaMais: boolean): Parcela {
+// Pagamento gravado, com a chave em que está no documento.
+type PagamentoGravado = { id: string; pagamento: PagamentoComissao };
+
+function parcelaPaga({ id, pagamento }: PagamentoGravado, naoSeAplicaMais: boolean): Parcela {
   return {
     numero: pagamento.parcela,
-    mes: pagamento.mes,
+    mes: inicioDoMes(pagamento.mes),
     base: pagamento.base,
+    baseCheia: pagamento.base,
     percentual: pagamento.percentual,
     valor: pagamento.valor,
     pagamento,
+    registroId: id,
     naoSeAplicaMais,
     valorMudouDepoisDePagar: false,
   };
@@ -265,12 +399,14 @@ function parcelaPaga(pagamento: PagamentoComissao, naoSeAplicaMais: boolean): Pa
 function linhaDosPagamentos(
   clienteId: string,
   chave: string,
-  pagas: PagamentoComissao[],
+  pagas: PagamentoGravado[],
   percentualProprio: boolean,
   naoSeAplicaMais: boolean
 ): LinhaComissao {
-  const ordenadas = [...pagas].sort((a, b) => a.parcela - b.parcela);
-  const ultima = ordenadas[ordenadas.length - 1];
+  const parcelas = pagas
+    .map((p) => parcelaPaga(p, naoSeAplicaMais))
+    .sort((a, b) => a.mes - b.mes);
+  const ultima = parcelas[parcelas.length - 1].pagamento as PagamentoComissao;
   return {
     clienteId,
     chave,
@@ -279,13 +415,16 @@ function linhaDosPagamentos(
     beneficiarioNome: ultima.beneficiarioNome,
     percentual: ultima.percentual,
     percentualProprio,
-    parcelas: ordenadas.map((p) => parcelaPaga(p, naoSeAplicaMais)),
+    parcelas,
   };
 }
 
 function pagamentosPorChave(registro: RegistroComissao | undefined) {
   return Object.entries(registro?.pagamentos ?? {})
-    .map(([chave, porParcela]) => [chave, Object.values(porParcela)] as const)
+    .map(([chave, porMes]) => {
+      const gravados: PagamentoGravado[] = Object.entries(porMes).map(([id, pagamento]) => ({ id, pagamento }));
+      return [chave, gravados] as const;
+    })
     .filter(([, pagas]) => pagas.length > 0);
 }
 
@@ -316,8 +455,8 @@ export function montarContratosComissao(
     vistos.add(cliente.id);
 
     const itens = itensDoContrato(cliente);
-    const inicio = cliente.dataFechamento ?? cliente.criadoEm;
-    const totalMeses = Math.max(0, ...itens.map((i) => i.meses));
+    const meses = mesesDoContrato(cliente, itens);
+    const totalMeses = meses.length;
     const veioPelaAgencia = registro?.agencia === true;
     const linhas: LinhaComissao[] = [];
     const zeradas: ComissaoZerada[] = [];
@@ -332,31 +471,38 @@ export function montarContratosComissao(
     )) {
       const ajuste = registro?.percentuais?.[c.chave];
       const percentual = ajuste ?? c.percentualPadrao;
-      const pagas = new Map((pagos.get(c.chave) ?? []).map((p) => [p.parcela, p]));
+      // Pagamentos são reconhecidos pelo mês de referência: mudar as datas do
+      // contrato não troca o mês que já foi pago.
+      const gravadas = pagos.get(c.chave) ?? [];
       pagos.delete(c.chave);
+      const porMes = new Map(gravadas.map((g) => [chaveDoMes(g.pagamento.mes), g]));
+      const reconhecidas = new Set<string>();
       const parcelas: Parcela[] = [];
 
       if (fechado && percentual > 0) {
-        for (let numero = 1; numero <= totalMeses; numero++) {
-          const base = itensDaParcela(itens, inicio, numero)
-            .filter(c.conta)
-            .reduce((total, i) => total + i.valorMensal, 0);
-          if (base <= 0) continue;
-          const pagamento = pagas.get(numero);
-          pagas.delete(numero);
+        for (const m of meses) {
+          const valores = valoresDoMes(
+            m.fatias.filter((f) => c.conta(f.item)),
+            m.diasNoMes
+          );
+          if (valores.base <= 0) continue;
+          const gravado = porMes.get(chaveDoMes(m.mes));
+          if (gravado) reconhecidas.add(gravado.id);
           parcelas.push(
-            pagamento
+            gravado
               ? {
-                  ...parcelaPaga(pagamento, false),
-                  numero,
-                  valorMudouDepoisDePagar: arredondar(pagamento.base) !== arredondar(base),
+                  ...parcelaPaga(gravado, false),
+                  numero: m.numero,
+                  mes: m.mes,
+                  baseCheia: valores.baseCheia,
+                  valorMudouDepoisDePagar: arredondar(gravado.pagamento.base) !== valores.base,
                 }
               : {
-                  numero,
-                  mes: mesDaParcela(inicio, numero),
-                  base: arredondar(base),
+                  numero: m.numero,
+                  mes: m.mes,
+                  ...valores,
                   percentual,
-                  valor: calcularComissao(base, percentual),
+                  valor: calcularComissao(valores.base, percentual),
                   naoSeAplicaMais: false,
                   valorMudouDepoisDePagar: false,
                 }
@@ -364,7 +510,9 @@ export function montarContratosComissao(
         }
       }
       // Parcelas pagas que não existem mais no cálculo de hoje.
-      for (const pagamento of pagas.values()) parcelas.push(parcelaPaga(pagamento, fechado));
+      for (const gravado of gravadas) {
+        if (!reconhecidas.has(gravado.id)) parcelas.push(parcelaPaga(gravado, fechado));
+      }
 
       if (parcelas.length === 0) {
         if (fechado && ajuste === 0) {
@@ -380,7 +528,7 @@ export function montarContratosComissao(
         beneficiarioNome: c.beneficiarioNome,
         percentual,
         percentualProprio: ajuste !== undefined,
-        parcelas: parcelas.sort((a, b) => a.numero - b.numero),
+        parcelas: parcelas.sort((a, b) => a.mes - b.mes || a.numero - b.numero),
       });
     }
 
@@ -397,15 +545,18 @@ export function montarContratosComissao(
       vendedorNome: nomeVendedor(cliente.vendedorId),
       semVendedor: cliente.semVendedor === true,
       dataFechamento: cliente.dataFechamento ?? null,
+      inicioServico: cliente.inicioServico,
+      fimServico: cliente.inicioServico ? cliente.fimServico : undefined,
       // O do 1º mês: continua informativo depois que produtos são liberados.
-      valorMensal: itensDaParcela(itens, inicio, 1).reduce((total, i) => total + i.valorMensal, 0),
+      valorMensal: meses[0]?.fatias.reduce((total, f) => total + f.item.valorMensal, 0) ?? 0,
       totalMeses,
-      semPrazo: itens.some((i) => i.semPrazo),
+      // Com a data final do serviço, o prazo dos produtos não é usado.
+      semPrazo: !(cliente.inicioServico && cliente.fimServico) && itens.some((i) => i.semPrazo),
       situacao: fechado ? "ativo" : cliente.cancelado ? "cancelado" : "reaberto",
       veioPelaAgencia,
       linhas: ordenarLinhas(linhas),
       zeradas,
-      ordem: inicio,
+      ordem: cliente.inicioServico ?? cliente.dataFechamento ?? cliente.criadoEm,
     });
   }
 
@@ -413,7 +564,7 @@ export function montarContratosComissao(
   for (const [clienteId, registro] of Object.entries(registros)) {
     const pagos = pagamentosPorChave(registro);
     if (vistos.has(clienteId) || pagos.length === 0) continue;
-    const primeiro = pagos[0][1][0];
+    const primeiro = pagos[0][1][0].pagamento;
     contratos.push({
       clienteId,
       razaoSocial: primeiro.razaoSocial,
@@ -449,6 +600,7 @@ export function montarContratosComissao(
 export function projetarLinhasDosVendedores(contratos: ContratoComissao[]): Record<string, ProjecaoLinha> {
   const projecao: Record<string, ProjecaoLinha> = {};
   for (const contrato of contratos) {
+    const periodo = periodoDeServico(contrato);
     for (const linha of contrato.linhas) {
       if (!linha.beneficiarioChave.startsWith("p_")) continue;
       const aberta = linha.parcelas.find((p) => !p.pagamento);
@@ -467,11 +619,13 @@ export function projetarLinhasDosVendedores(contratos: ContratoComissao[]): Reco
         papel: linha.papel,
         totalParcelas: contrato.totalMeses,
         dataFechamento: contrato.dataFechamento,
+        ...(periodo ? { periodoServico: periodo } : {}),
         situacao: contrato.situacao,
         parcelas: linha.parcelas.map((p) => ({
           numero: p.numero,
           mes: p.mes,
           base: p.base,
+          ...(p.proporcional ? { baseCheia: p.baseCheia, proporcional: p.proporcional } : {}),
           percentual: p.percentual,
           valor: p.valor,
           paga: Boolean(p.pagamento),
@@ -598,7 +752,7 @@ export function montarRelatorioPrevisao(
     { rotulo: "Total", valor: arredondar(geral.aPagar + geral.previsto + geral.pago) },
   ];
   const quem = beneficiario ? linhas[0]?.beneficiarioNome ?? "" : "Todos";
-  const subtitulo = `Gerado em ${geradoEm.toLocaleDateString("pt-BR")}  ·  Quem recebe: ${quem}  ·  Valores mensais até o fim de cada contrato`;
+  const subtitulo = `Gerado em ${geradoEm.toLocaleDateString("pt-BR")}  ·  Quem recebe: ${quem}  ·  Por mês de serviço, com pagamento no dia ${DIA_DO_PAGAMENTO} do mês seguinte`;
   const moeda = (titulo: string): ColunaPlanilha => ({ titulo, tipo: "moeda", total: true });
 
   const resumo: AbaSinergia = {
@@ -634,10 +788,12 @@ export function montarRelatorioPrevisao(
     colunas: [
       { titulo: "Quem recebe" },
       { titulo: "Como recebe" },
-      { titulo: "Cliente" },
+      { titulo: "Cliente", quebra: true },
       { titulo: "Vendedor" },
-      { titulo: "Fechamento" },
-      { titulo: "Meses", tipo: "inteiro" },
+      { titulo: "Fechamento", tipo: "data" },
+      { titulo: "Início do serviço", tipo: "data" },
+      { titulo: "Fim do serviço", tipo: "data" },
+      { titulo: "Parcelas", tipo: "inteiro" },
       { titulo: "% atual", tipo: "percentual" },
       ...meses.map((mes) => moeda(rotuloMes(mes))),
       moeda("Total até o fim"),
@@ -652,7 +808,9 @@ export function montarRelatorioPrevisao(
         ROTULO_PAPEL[linha.papel],
         contrato.razaoSocial,
         nomeDoVendedor(contrato),
-        data(contrato.dataFechamento),
+        contrato.dataFechamento ?? "",
+        contrato.inicioServico ?? "",
+        contrato.fimServico ?? "",
         contrato.totalMeses,
         linha.percentual,
         ...meses.map((mes) => {
@@ -678,7 +836,10 @@ export function montarRelatorioPrevisao(
       { titulo: "Cliente" },
       { titulo: "Mês" },
       { titulo: "Parcela" },
-      moeda("Valor do contrato no mês"),
+      { titulo: "Vencimento", tipo: "data" },
+      { titulo: "Proporcional" },
+      // Somar o valor do contrato entre beneficiários não faz sentido.
+      { titulo: "Valor do contrato no mês", tipo: "moeda" },
       { titulo: "%", tipo: "percentual" },
       moeda("Comissão"),
       { titulo: "Situação" },
@@ -692,6 +853,8 @@ export function montarRelatorioPrevisao(
         contrato.razaoSocial,
         rotuloMes(p.mes),
         `${p.numero}/${contrato.totalMeses}`,
+        vencimentoDaParcela(p.mes),
+        p.proporcional ?? "",
         p.base,
         p.percentual,
         p.valor,
@@ -701,8 +864,6 @@ export function montarRelatorioPrevisao(
       ])
     ),
   };
-  // Somar o valor do contrato entre beneficiários não faz sentido.
-  parcelas.colunas[5].total = false;
 
   return [resumo, porContrato, parcelas];
 }

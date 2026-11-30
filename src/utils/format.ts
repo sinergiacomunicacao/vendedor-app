@@ -58,6 +58,8 @@ export function parseData(value: string, fimDoDia = false): number | null {
   if (!match) return null;
   const [, dia, mes, ano] = match;
   const data = new Date(Number(ano), Number(mes) - 1, Number(dia));
+  // Datas que não existem (31/02) não podem "virar" outra.
+  if (data.getDate() !== Number(dia) || data.getMonth() !== Number(mes) - 1) return null;
   if (fimDoDia) data.setHours(23, 59, 59, 999);
   return data.getTime();
 }

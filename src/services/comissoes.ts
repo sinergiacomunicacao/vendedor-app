@@ -73,7 +73,8 @@ export type RegistroComissao = {
   agencia?: boolean;
   // Ajuste de percentual só deste contrato, por chave.
   percentuais?: Record<string, number>;
-  // Parcelas pagas: chave -> número da parcela -> foto do pagamento.
+  // Parcelas pagas: chave -> mês de referência ("2026-12"; nos registros
+  // antigos, o número da parcela) -> foto do pagamento.
   pagamentos?: Record<string, Record<string, PagamentoComissao>>;
 };
 
@@ -96,6 +97,9 @@ export type ParcelaProjecao = {
   valor: number;
   paga: boolean;
   pagaEm: number | null;
+  // Só nos meses proporcionais: o valor do mês cheio e "27 de 31 dias".
+  baseCheia?: number;
+  proporcional?: string;
 };
 
 export type ProjecaoLinha = {
@@ -107,6 +111,7 @@ export type ProjecaoLinha = {
   papel: PapelComissao;
   totalParcelas: number;
   dataFechamento: number | null;
+  periodoServico?: string;
   situacao: SituacaoContrato;
   parcelas: ParcelaProjecao[];
   // Resumo do mês em aberto, no formato anterior à comissão mensal: evita que
@@ -171,20 +176,36 @@ function mudou(desejada: ProjecaoLinha, atual: ProjecaoComId) {
   return estavel(desejada) !== estavel(gravada);
 }
 
+// Quantas vezes o mesmo conteúdo é regravado antes de desistir. Só acontece se
+// outro aparelho com uma versão antiga do app ficar desfazendo a gravação.
+const MAX_REGRAVACOES = 3;
+
+export type MemoriaDeGravacoes = Map<string, { conteudo: string; vezes: number }>;
+
+function podeGravar(memoria: MemoriaDeGravacoes, id: string, conteudo: string) {
+  const anterior = memoria.get(id);
+  const vezes = anterior?.conteudo === conteudo ? anterior.vezes + 1 : 1;
+  memoria.set(id, { conteudo, vezes });
+  return vezes <= MAX_REGRAVACOES;
+}
+
 // Põe as linhas gravadas em dia com o que o gestor calculou: cria/atualiza o
 // que mudou e apaga o que não existe mais. Só escreve a diferença; devolve
 // quantas operações fez.
 export async function sincronizarProjecoes(
   desejadas: Record<string, ProjecaoLinha>,
-  atuais: Record<string, ProjecaoComId>
+  atuais: Record<string, ProjecaoComId>,
+  memoria: MemoriaDeGravacoes
 ): Promise<number> {
   const operacoes: { tipo: "set" | "delete"; id: string; dados?: ProjecaoLinha }[] = [];
   for (const [id, desejada] of Object.entries(desejadas)) {
     const atual = atuais[id];
-    if (!atual || mudou(desejada, atual)) operacoes.push({ tipo: "set", id, dados: desejada });
+    if ((!atual || mudou(desejada, atual)) && podeGravar(memoria, id, estavel(desejada))) {
+      operacoes.push({ tipo: "set", id, dados: desejada });
+    }
   }
   for (const id of Object.keys(atuais)) {
-    if (!desejadas[id]) operacoes.push({ tipo: "delete", id });
+    if (!desejadas[id] && podeGravar(memoria, id, "apagada")) operacoes.push({ tipo: "delete", id });
   }
 
   const agora = Date.now();
@@ -241,19 +262,20 @@ export async function definirPercentualDaComissao(
 export async function marcarParcelaPaga(
   clienteId: string,
   chave: string,
+  mesDeReferencia: string,
   pagamento: PagamentoComissao
 ) {
   await setDoc(
     doc(db, "comissoes", clienteId),
-    { pagamentos: { [chave]: { [pagamento.parcela]: pagamento } } },
+    { pagamentos: { [chave]: { [mesDeReferencia]: pagamento } } },
     { merge: true }
   );
 }
 
-export async function desfazerParcelaPaga(clienteId: string, chave: string, parcela: number) {
+export async function desfazerParcelaPaga(clienteId: string, chave: string, registroId: string) {
   await setDoc(
     doc(db, "comissoes", clienteId),
-    { pagamentos: { [chave]: { [parcela]: deleteField() } } },
+    { pagamentos: { [chave]: { [registroId]: deleteField() } } },
     { merge: true }
   );
 }
