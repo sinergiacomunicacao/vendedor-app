@@ -7,7 +7,7 @@ import {
   SituacaoContrato,
 } from "../services/comissoes";
 import { Cliente, ProdutoInteresse, produtoComEstabelecimento } from "../types";
-import type { AbaPlanilha } from "./planilha";
+import type { AbaSinergia, ColunaPlanilha, Destaque } from "./xlsxSinergia";
 
 export type { SituacaoContrato };
 
@@ -567,12 +567,14 @@ const ROTULO_ESTADO: Record<EstadoParcela, string> = {
   prevista: "Prevista",
 };
 
-// Planilha da previsão: uma aba com os meses lado a lado e outra com cada
-// parcela. `beneficiario` limita o relatório a uma pessoa/entidade.
+// Planilha da previsão, em três abas: resumo por quem recebe, os contratos com
+// os meses lado a lado e cada parcela. `beneficiario` limita o relatório a uma
+// pessoa/entidade.
 export function montarRelatorioPrevisao(
   contratos: ContratoComissao[],
-  beneficiario: string | null
-): AbaPlanilha[] {
+  beneficiario: string | null,
+  geradoEm = new Date()
+): AbaSinergia[] {
   const entradas = contratos.flatMap((contrato) =>
     contrato.linhas
       .filter((linha) => !beneficiario || linha.beneficiarioChave === beneficiario)
@@ -583,87 +585,124 @@ export function montarRelatorioPrevisao(
       a.linha.beneficiarioNome.localeCompare(b.linha.beneficiarioNome, "pt-BR") ||
       a.contrato.razaoSocial.localeCompare(b.contrato.razaoSocial, "pt-BR")
   );
-  const meses = preverPorMes(entradas.map((e) => e.linha)).map((m) => m.mes);
+  const linhas = entradas.map((e) => e.linha);
+  const meses = preverPorMes(linhas).map((m) => m.mes);
   const data = (ms: number | null | undefined) => (ms ? new Date(ms).toLocaleDateString("pt-BR") : "");
   const nomeDoVendedor = (c: ContratoComissao) => (c.semVendedor ? "Sem vendedor" : c.vendedorNome);
 
-  const porContrato = entradas.map(({ contrato, linha }) => {
-    const totais = totaisDasParcelas(linha.parcelas);
-    return [
-      linha.beneficiarioNome,
-      ROTULO_PAPEL[linha.papel],
-      contrato.razaoSocial,
-      nomeDoVendedor(contrato),
-      data(contrato.dataFechamento),
-      String(contrato.totalMeses),
-      linha.percentual,
-      ...meses.map((mes) => {
-        const doMes = linha.parcelas.filter((p) => p.mes === mes);
-        return doMes.length > 0 ? arredondar(doMes.reduce((t, p) => t + p.valor, 0)) : "";
-      }),
-      arredondar(totais.aPagar + totais.previsto + totais.pago),
-      totais.pago,
-      totais.aPagar,
-      totais.previsto,
-    ];
-  });
-  const colunas = [
-    "Beneficiário",
-    "Tipo",
-    "Cliente",
-    "Vendedor",
-    "Fechamento",
-    "Meses",
-    "% atual",
-    ...meses.map(rotuloMes),
-    "Total até o fim",
-    "Já pago",
-    "A pagar (até este mês)",
-    "Previsto",
+  const geral = totaisDasParcelas(linhas.flatMap((l) => l.parcelas));
+  const destaques: Destaque[] = [
+    { rotulo: "A pagar", valor: geral.aPagar },
+    { rotulo: "Previsto", valor: geral.previsto, cor: "neutra" },
+    { rotulo: "Já pago", valor: geral.pago, cor: "verde" },
+    { rotulo: "Total", valor: arredondar(geral.aPagar + geral.previsto + geral.pago) },
   ];
-  const primeiraColunaNumerica = 7;
-  const total = colunas.map((_, i) =>
-    i === 0
-      ? "TOTAL"
-      : i < primeiraColunaNumerica
-        ? ""
-        : arredondar(porContrato.reduce((t, linha) => t + (Number(linha[i]) || 0), 0))
-  );
+  const quem = beneficiario ? linhas[0]?.beneficiarioNome ?? "" : "Todos";
+  const subtitulo = `Gerado em ${geradoEm.toLocaleDateString("pt-BR")}  ·  Quem recebe: ${quem}  ·  Valores mensais até o fim de cada contrato`;
+  const moeda = (titulo: string): ColunaPlanilha => ({ titulo, tipo: "moeda", total: true });
 
-  const porParcela = entradas.flatMap(({ contrato, linha }) =>
-    linha.parcelas.map((p) => [
-      linha.beneficiarioNome,
-      ROTULO_PAPEL[linha.papel],
-      contrato.razaoSocial,
-      rotuloMes(p.mes),
-      `${p.numero}/${contrato.totalMeses}`,
-      p.base,
-      p.percentual,
-      p.valor,
-      ROTULO_ESTADO[estadoDaParcela(Boolean(p.pagamento), p.mes)],
-      data(p.pagamento?.em),
-      p.pagamento?.por ?? "",
-    ])
-  );
+  const resumo: AbaSinergia = {
+    nome: "Resumo",
+    titulo: "Comissões · Resumo",
+    subtitulo,
+    destaques,
+    colunas: [
+      { titulo: "Quem recebe" },
+      { titulo: "Como recebe" },
+      { titulo: "Contratos", tipo: "inteiro" },
+      moeda("A pagar"),
+      moeda("Previsto"),
+      moeda("Já pago"),
+      moeda("Total"),
+    ],
+    linhas: resumirPorBeneficiario(linhas).map((r) => [
+      r.nome,
+      r.papeis.map((p) => ROTULO_PAPEL[p]).join(" / "),
+      r.contratos,
+      r.aPagar,
+      r.previsto,
+      r.pago,
+      arredondar(r.aPagar + r.previsto + r.pago),
+    ]),
+  };
 
-  return [
-    { nome: "Previsão por contrato", colunas, linhas: [...porContrato, total] },
-    {
-      nome: "Parcelas",
-      colunas: [
-        "Beneficiário",
-        "Tipo",
-        "Cliente",
-        "Mês",
-        "Parcela",
-        "Valor do mês",
-        "%",
-        "Comissão",
-        "Situação",
-        "Paga em",
-        "Paga por",
-      ],
-      linhas: porParcela,
-    },
-  ];
+  const porContrato: AbaSinergia = {
+    nome: "Por contrato",
+    titulo: "Comissões · Mês a mês por contrato",
+    subtitulo,
+    destaques,
+    colunas: [
+      { titulo: "Quem recebe" },
+      { titulo: "Como recebe" },
+      { titulo: "Cliente" },
+      { titulo: "Vendedor" },
+      { titulo: "Fechamento" },
+      { titulo: "Meses", tipo: "inteiro" },
+      { titulo: "% atual", tipo: "percentual" },
+      ...meses.map((mes) => moeda(rotuloMes(mes))),
+      moeda("Total até o fim"),
+      moeda("Já pago"),
+      moeda("A pagar"),
+      moeda("Previsto"),
+    ],
+    linhas: entradas.map(({ contrato, linha }) => {
+      const totais = totaisDasParcelas(linha.parcelas);
+      return [
+        linha.beneficiarioNome,
+        ROTULO_PAPEL[linha.papel],
+        contrato.razaoSocial,
+        nomeDoVendedor(contrato),
+        data(contrato.dataFechamento),
+        contrato.totalMeses,
+        linha.percentual,
+        ...meses.map((mes) => {
+          const doMes = linha.parcelas.filter((p) => p.mes === mes);
+          return doMes.length > 0 ? arredondar(doMes.reduce((t, p) => t + p.valor, 0)) : "";
+        }),
+        arredondar(totais.aPagar + totais.previsto + totais.pago),
+        totais.pago,
+        totais.aPagar,
+        totais.previsto,
+      ];
+    }),
+  };
+
+  const parcelas: AbaSinergia = {
+    nome: "Parcelas",
+    titulo: "Comissões · Parcelas",
+    subtitulo,
+    destaques,
+    colunas: [
+      { titulo: "Quem recebe" },
+      { titulo: "Como recebe" },
+      { titulo: "Cliente" },
+      { titulo: "Mês" },
+      { titulo: "Parcela" },
+      moeda("Valor do contrato no mês"),
+      { titulo: "%", tipo: "percentual" },
+      moeda("Comissão"),
+      { titulo: "Situação" },
+      { titulo: "Paga em" },
+      { titulo: "Paga por" },
+    ],
+    linhas: entradas.flatMap(({ contrato, linha }) =>
+      linha.parcelas.map((p) => [
+        linha.beneficiarioNome,
+        ROTULO_PAPEL[linha.papel],
+        contrato.razaoSocial,
+        rotuloMes(p.mes),
+        `${p.numero}/${contrato.totalMeses}`,
+        p.base,
+        p.percentual,
+        p.valor,
+        ROTULO_ESTADO[estadoDaParcela(Boolean(p.pagamento), p.mes)],
+        data(p.pagamento?.em),
+        p.pagamento?.por ?? "",
+      ])
+    ),
+  };
+  // Somar o valor do contrato entre beneficiários não faz sentido.
+  parcelas.colunas[5].total = false;
+
+  return [resumo, porContrato, parcelas];
 }

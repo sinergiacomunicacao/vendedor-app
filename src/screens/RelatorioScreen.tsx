@@ -84,6 +84,12 @@ export default function RelatorioScreen({ navigation }: Props) {
     return (id: string) => mapa.get(id) ?? "Vendedor removido";
   }, [vendedores]);
 
+  // Contas excluídas só entram no filtro se ainda tiverem cliente; sem isso a
+  // mesma pessoa apareceria repetida (conta antiga e conta atual).
+  const vendedoresDoFiltro = vendedores.filter(
+    (v) => v.ativo || clientes.some((c) => c.vendedorId === v.id)
+  );
+
   const clientesFiltrados = useMemo(() => {
     const inicio = parseData(dataInicio, false);
     const fim = parseData(dataFim, true);
@@ -218,7 +224,7 @@ export default function RelatorioScreen({ navigation }: Props) {
               Todos
             </Text>
           </Pressable>
-          {vendedores.map((v) => {
+          {vendedoresDoFiltro.map((v) => {
             const ativo = vendedorIds.includes(v.id);
             return (
               <Pressable
@@ -228,6 +234,7 @@ export default function RelatorioScreen({ navigation }: Props) {
               >
                 <Text style={[styles.opcaoTexto, ativo && styles.opcaoTextoSelecionado]}>
                   {v.nome}
+                  {v.ativo ? "" : " (excluído)"}
                 </Text>
               </Pressable>
             );

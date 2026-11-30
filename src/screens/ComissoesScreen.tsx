@@ -40,7 +40,7 @@ import {
 } from "../utils/comissoes";
 import { showAlert } from "../utils/alert";
 import { formatarMoeda, formatarPercentual } from "../utils/format";
-import { exportarPastaDeTrabalho } from "../utils/planilha";
+import { exportarPlanilhaSinergia } from "../utils/planilha";
 
 type Aba = "resumo" | "contratos" | "previsao" | "regras";
 type FiltroStatus = "todas" | EstadoParcela;
@@ -283,15 +283,17 @@ export default function ComissoesScreen() {
   }
 
   async function exportar() {
+    // O Resumo não tem filtro na tela, então exporta tudo.
+    const daAbaResumo = aba === "resumo";
     setExportando(true);
     try {
-      await exportarPastaDeTrabalho(
-        "previsao-comissoes.xlsx",
-        montarRelatorioPrevisao(contratos, beneficiarioFiltro),
-        "Exportar previsão de comissões"
+      await exportarPlanilhaSinergia(
+        `comissoes-sinergia-${new Date().toLocaleDateString("sv-SE")}.xlsx`,
+        montarRelatorioPrevisao(contratos, daAbaResumo ? null : beneficiarioFiltro),
+        "Exportar comissões"
       );
     } catch {
-      showAlert("Erro", "Não foi possível gerar o relatório. Tente novamente.");
+      showAlert("Erro", "Não foi possível gerar a planilha. Tente novamente.");
     } finally {
       setExportando(false);
     }
@@ -592,6 +594,20 @@ export default function ComissoesScreen() {
     </View>
   );
 
+  const botaoExportar = (
+    <Pressable
+      style={[styles.botaoLargo, (exportando || todasLinhas.length === 0) && styles.botaoDesabilitado]}
+      onPress={exportar}
+      disabled={exportando || todasLinhas.length === 0}
+    >
+      {exportando ? (
+        <ActivityIndicator color={colors.surface} />
+      ) : (
+        <Text style={styles.botaoPagarTexto}>Exportar planilha (Excel)</Text>
+      )}
+    </Pressable>
+  );
+
   const cabecalhoPrevisao = (
     <View>
       <Text style={styles.ajuda}>
@@ -600,17 +616,7 @@ export default function ComissoesScreen() {
         {beneficiarioFiltro ? " para quem está selecionado" : ""}.
       </Text>
       {chipsBeneficiario}
-      <Pressable
-        style={[styles.botaoLargo, (exportando || previsao.length === 0) && styles.botaoDesabilitado]}
-        onPress={exportar}
-        disabled={exportando || previsao.length === 0}
-      >
-        {exportando ? (
-          <ActivityIndicator color={colors.surface} />
-        ) : (
-          <Text style={styles.botaoPagarTexto}>Exportar relatório (Excel)</Text>
-        )}
-      </Pressable>
+      {botaoExportar}
     </View>
   );
 
@@ -753,10 +759,13 @@ export default function ComissoesScreen() {
           renderItem={renderResumo}
           contentContainerStyle={styles.lista}
           ListHeaderComponent={
-            <Text style={styles.ajuda}>
-              "A pagar" são os meses que já chegaram e não foram pagos; "Previsto", os meses futuros até o
-              fim dos contratos. Toque para ver os contratos.
-            </Text>
+            <View>
+              <Text style={styles.ajuda}>
+                "A pagar" são os meses que já chegaram e não foram pagos; "Previsto", os meses futuros até o
+                fim dos contratos. Toque para ver os contratos.
+              </Text>
+              {botaoExportar}
+            </View>
           }
           ListEmptyComponent={semContratos}
         />
